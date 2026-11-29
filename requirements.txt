@@ -1,0 +1,7 @@
+simpy>=4.1
+numpy
+scipy
+pandas
+matplotlib
+pygame>=2.5
+jupyter

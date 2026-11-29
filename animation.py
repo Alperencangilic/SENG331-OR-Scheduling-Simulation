@@ -1,0 +1,532 @@
+"""
+2D animation of the OR scheduling simulation (bonus part of the SENG 331 project).
+
+The SimPy model in or_sim.py is run with trace=True; the recorded event trace is then
+replayed with pygame: patients wait in the pre-op holding area, are operated in their OR,
+emergencies arrive and (preempt policy) interrupt elective cases, ORs are cleaned (turnover).
+
+Usage:  python animation.py [--ors 4] [--buffer 15] [--policy preempt|next_gap] [--seed 66]
+Keys :  SPACE pause | UP/DOWN speed | P policy | 3 4 5 number of ORs | B buffer 15/30
+        N new day | R restart | ESC quit
+"""
+import argparse
+import math
+import os
+from dataclasses import replace
+
+import numpy as np
+import pygame
+
+from or_sim import Config, run_day, clock, TYPE_NAMES, SURGERY, TURNOVER
+
+W, H = 1400, 860
+SPEEDS = [1, 2, 5, 10, 20, 40, 80]          # simulated minutes per real second
+
+BG = (236, 241, 246)
+PANEL = (255, 255, 255)
+BORDER = (205, 214, 224)
+INK = (30, 41, 59)
+MUTED = (100, 116, 139)
+TYPE_COL = [(127, 179, 213), (46, 134, 193), (27, 79, 114)]
+EMERG = (231, 76, 60)
+TURN = (245, 176, 65)
+RESUME = (142, 68, 173)
+GOOD = (39, 174, 96)
+ROOM_FILL = {"idle": (234, 247, 237), "surgery": (224, 236, 250), "emergency": (253, 228, 228),
+             "turnover": (255, 244, 214)}
+ROOM_EDGE = {"idle": (150, 200, 160), "surgery": (46, 134, 193), "emergency": EMERG, "turnover": TURN}
+
+LEFT = pygame.Rect(16, 72, 330, 500)
+CENTER = pygame.Rect(362, 72, 640, 500)
+RIGHT = pygame.Rect(1018, 72, 366, 500)
+GANTT = pygame.Rect(16, 584, W - 32, 262)
+TOKEN_R = 14
+
+
+def lerp(a, b, s):
+    return a + (b - a) * s
+
+
+class Token:
+    def __init__(self, case, x, y):
+        self.case = case
+        self.x, self.y = x, y
+        self.tx, self.ty = x, y
+        self.alpha = 255
+        self.exit_time = None                 # real time when it reached recovery
+
+    @property
+    def color(self):
+        return EMERG if self.case.kind == "emergency" else TYPE_COL[self.case.stype]
+
+
+class Animator:
+    def __init__(self, cfg, seed, speed_idx=3):
+        pygame.font.init()
+        f = "segoeui,arial,dejavusans"
+        self.font = pygame.font.SysFont(f, 15)
+        self.small = pygame.font.SysFont(f, 12)
+        self.tiny = pygame.font.SysFont(f, 11, bold=True)
+        self.bold = pygame.font.SysFont(f, 16, bold=True)
+        self.big = pygame.font.SysFont(f, 30, bold=True)
+        self.speed_idx = speed_idx
+        self.paused = False
+        self.real_time = 0.0
+        self.load(cfg, seed, 0.0)
+
+    # ---- model / replay state -------------------------------------------
+    def load(self, cfg, seed, start_at=0.0):
+        self.cfg, self.seed = cfg, seed
+        self.model = run_day(cfg, seed, trace=True)
+        self.cases = {c.name: c for c in self.model.electives + self.model.emergencies}
+        self.trace = self.model.trace
+        self.T = self.model.env.now
+        self.tmax = max(720.0, math.ceil((self.T + 20) / 60) * 60)
+        self.cancel_time = {e["case"]: e["t"] for e in self.trace if e["ev"] == "cancel"}
+        # 1-minute grid of queue lengths and busy ORs for the live chart
+        self.grid = np.arange(0, self.tmax + 1, 1.0)
+        sample = lambda mon: np.asarray(mon.x)[np.searchsorted(mon.t, self.grid, side="right") - 1]
+        self.g_qel = sample(self.model.q_elective)
+        self.g_qem = sample(self.model.q_emergency)
+        self.g_qres = sample(self.model.q_resume)
+        self.g_busy = sum((sample(m) > 0).astype(float) for m in self.model.room_mon)
+        self.room_rects = self._room_layout(cfg.n_ors)
+        self.seek(start_at)
+
+    def reset_state(self):
+        n = self.cfg.n_ors
+        self.now = 0.0
+        self.ev_idx = 0
+        self.tokens = {}
+        self.holding = [[] for _ in range(n)]
+        self.emerg_q, self.resume_q, self.recovery, self.cancelled = [], [], [], []
+        self.rooms = [dict(state="idle", case=None, t0=0.0, t1=0.0) for _ in range(n)]
+        self.elapsed = {}                       # surgery minutes done per case
+        self.preempted = {}                     # preemptions so far per case
+        self.done = self.n_cancel = self.n_emerg = self.n_preempt = self.n_late = 0
+        self.d_el, self.d_em = [], []
+
+    def seek(self, t):
+        self.reset_state()
+        self.advance_to(min(t, self.T))
+        self.update_targets()
+        for tok in self.tokens.values():
+            tok.x, tok.y = tok.tx, tok.ty
+        for name in list(self.recovery):
+            self.tokens.pop(name, None)
+        self.recovery.clear()
+
+    def advance_to(self, t):
+        self.now = t
+        while self.ev_idx < len(self.trace) and self.trace[self.ev_idx]["t"] <= t:
+            self.apply(self.trace[self.ev_idx])
+            self.ev_idx += 1
+
+    def _remove_everywhere(self, name):
+        for lst in (*self.holding, self.emerg_q, self.resume_q):
+            if name in lst:
+                lst.remove(name)
+
+    def apply(self, e):
+        name, k, t = e["case"], e["room"], e["t"]
+        case = self.cases[name]
+        if e["ev"] == "ready":
+            self.tokens[name] = Token(case, LEFT.x - 20, self._lane_y(k))
+            self.holding[k].append(name)
+        elif e["ev"] == "arrive":
+            self.tokens[name] = Token(case, LEFT.x - 20, self._lane_y("emerg"))
+            self.emerg_q.append(name)
+            self.n_emerg += 1
+        elif e["ev"] == "start":
+            self._remove_everywhere(name)
+            self.rooms[k] = dict(state="emergency" if case.kind == "emergency" else "surgery",
+                                 case=name, t0=t, t1=e["end"])
+            if not e["resumed"]:
+                self.elapsed[name] = 0.0
+                (self.d_em if case.kind == "emergency" else self.d_el).append(t - case.arrival)
+        elif e["ev"] == "preempted":
+            self.elapsed[name] += t - self.rooms[k]["t0"]
+            self.rooms[k] = dict(state="idle", case=None, t0=t, t1=t)
+            self.resume_q.append(name)
+            self.n_preempt += 1
+            self.preempted[name] = self.preempted.get(name, 0) + 1
+        elif e["ev"] == "end":
+            self.elapsed[name] += t - self.rooms[k]["t0"]
+            self.recovery.append(name)
+            self.done += 1
+            self.n_late += t > self.cfg.regular_end
+        elif e["ev"] == "turnover":
+            self.rooms[k] = dict(state="turnover", case=name, t0=t, t1=e["end"])
+        elif e["ev"] == "free":
+            self.rooms[k] = dict(state="idle", case=None, t0=t, t1=t)
+        elif e["ev"] == "cancel":
+            self._remove_everywhere(name)
+            self.cancelled.append(name)
+            self.n_cancel += 1
+
+    # ---- layout ---------------------------------------------------------
+    def _lane_y(self, lane):
+        top = LEFT.y + 74
+        if lane == "emerg":
+            return top + self.cfg.n_ors * 46 + 22
+        if lane == "resume":
+            return top + self.cfg.n_ors * 46 + 22 + 62
+        return top + lane * 46
+
+    def _room_layout(self, n):
+        cols = 2 if n == 4 else 3
+        rows = math.ceil(n / cols)
+        gap, top, bottom = 14, CENTER.y + 44, CENTER.bottom - 74
+        w = (CENTER.w - 28 - (cols - 1) * gap) / cols
+        h = min(196, (bottom - top - (rows - 1) * gap) / rows)
+        y0 = top + ((bottom - top) - (rows * h + (rows - 1) * gap)) / 2
+        rects = []
+        for i in range(n):
+            r, c = divmod(i, cols)
+            in_row = min(cols, n - r * cols)
+            x0 = CENTER.x + 14 + (CENTER.w - 28 - (in_row * w + (in_row - 1) * gap)) / 2
+            rects.append(pygame.Rect(int(x0 + c * (w + gap)), int(y0 + r * (h + gap)), int(w), int(h)))
+        return rects
+
+    def update_targets(self):
+        for k, lst in enumerate(self.holding):
+            for i, name in enumerate(lst):
+                self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 108 + i * 33, self._lane_y(k)
+        for lane, lst in (("emerg", self.emerg_q), ("resume", self.resume_q)):
+            for i, name in enumerate(lst):
+                self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 108 + i * 33, self._lane_y(lane)
+        cy = self._lane_y("resume") + 70
+        for i, name in enumerate(self.cancelled):
+            self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 24 + i * 31, cy + 34
+        for k, room in enumerate(self.rooms):
+            if room["case"] and room["state"] != "turnover":
+                r = self.room_rects[k]
+                self.tokens[room["case"]].tx, self.tokens[room["case"]].ty = r.x + 40, r.y + 66
+        for i, name in enumerate(self.recovery):
+            tok = self.tokens[name]
+            tok.tx, tok.ty = CENTER.x + 120 + (i % 14) * 33, CENTER.bottom - 30
+
+    # ---- frame update -----------------------------------------------------
+    def step(self, dt):
+        self.real_time += dt
+        if not self.paused:
+            target = min(self.now + dt * SPEEDS[self.speed_idx], self.T + 15)
+            self.advance_to(target)
+            if target >= self.T + 15:
+                self.paused = True
+        self.update_targets()
+        s = 1 - math.exp(-dt * 7)
+        for name, tok in list(self.tokens.items()):
+            tok.x, tok.y = lerp(tok.x, tok.tx, s), lerp(tok.y, tok.ty, s)
+            if name in self.recovery:
+                if tok.exit_time is None and abs(tok.x - tok.tx) + abs(tok.y - tok.ty) < 3:
+                    tok.exit_time = self.real_time
+                if tok.exit_time is not None:
+                    tok.alpha = max(0, 255 - int((self.real_time - tok.exit_time) * 140))
+                    if tok.alpha == 0:
+                        self.recovery.remove(name)
+                        del self.tokens[name]
+
+    # ---- drawing --------------------------------------------------------
+    def text(self, surf, s, pos, font=None, color=INK, anchor="topleft"):
+        img = (font or self.font).render(s, True, color)
+        rect = img.get_rect(**{anchor: pos})
+        surf.blit(img, rect)
+        return rect
+
+    def panel(self, surf, rect, title):
+        pygame.draw.rect(surf, PANEL, rect, border_radius=10)
+        pygame.draw.rect(surf, BORDER, rect, 1, border_radius=10)
+        self.text(surf, title, (rect.x + 14, rect.y + 10), self.bold)
+
+    def draw_token(self, surf, tok, label=True):
+        r = TOKEN_R
+        s = pygame.Surface((2 * r + 4, 2 * r + 4), pygame.SRCALPHA)
+        pygame.draw.circle(s, (*tok.color, tok.alpha), (r + 2, r + 2), r)
+        pygame.draw.circle(s, (255, 255, 255, tok.alpha), (r + 2, r + 2), r, 2)
+        if label:
+            img = self.tiny.render(tok.case.name, True, (255, 255, 255))
+            img.set_alpha(tok.alpha)
+            s.blit(img, img.get_rect(center=(r + 2, r + 2)))
+        surf.blit(s, (tok.x - r - 2, tok.y - r - 2))
+
+    def draw_header(self, surf):
+        pygame.draw.rect(surf, (27, 50, 79), (0, 0, W, 60))
+        self.text(surf, "Hospital Operating Room Scheduling", (18, 8), self.bold, (255, 255, 255))
+        self.text(surf, "SimPy discrete-event simulation - event replay", (18, 32), self.small, (190, 205, 225))
+        c = self.cfg
+        info = (f"{c.n_ors} ORs  |  buffer {c.buffer:g} min  |  policy: {c.policy}  |  seed {self.seed}  |  "
+                f"speed x{SPEEDS[self.speed_idx]} (sim-min/s){'  |  PAUSED' if self.paused else ''}")
+        self.text(surf, info, (390, 10), self.font, (255, 255, 255))
+        self.text(surf, "SPACE pause   UP/DOWN speed   P policy   3/4/5 ORs   B buffer   N new day   R restart   ESC quit",
+                  (390, 34), self.small, (190, 205, 225))
+        self.text(surf, clock(self.now), (W - 20, 30), self.big,
+                  (255, 200, 120) if self.now > self.cfg.regular_end else (255, 255, 255), "midright")
+
+    def draw_left(self, surf):
+        self.panel(surf, LEFT, "Pre-op holding area")
+        self.text(surf, "electives wait here from their planned start", (LEFT.x + 14, LEFT.y + 32), self.small, MUTED)
+        lanes = [(k, f"OR {k + 1}", TYPE_COL[1]) for k in range(self.cfg.n_ors)]
+        lanes += [("emerg", "EMERG.", EMERG), ("resume", "Resume", RESUME)]
+        for lane, label, col in lanes:
+            y = self._lane_y(lane)
+            pygame.draw.rect(surf, (246, 248, 251), (LEFT.x + 10, y - 19, LEFT.w - 20, 38), border_radius=8)
+            pygame.draw.rect(surf, col, (LEFT.x + 10, y - 19, 5, 38), border_radius=3)
+            self.text(surf, label, (LEFT.x + 22, y), self.bold if lane in ("emerg", "resume") else self.font,
+                      col if lane in ("emerg", "resume") else INK, "midleft")
+        self.text(surf, "Emergency arrivals (common queue)", (LEFT.x + 14, self._lane_y("emerg") - 34),
+                  self.small, MUTED)
+        self.text(surf, "Preempted electives waiting to resume", (LEFT.x + 14, self._lane_y("resume") - 34),
+                  self.small, MUTED)
+        cy = self._lane_y("resume") + 70
+        self.text(surf, f"Cancelled (time overrun): {self.n_cancel}", (LEFT.x + 14, cy), self.font, EMERG)
+
+    def draw_rooms(self, surf):
+        self.panel(surf, CENTER, "Operating rooms")
+        self.text(surf, "a case holds its OR during surgery and turnover (cleaning)", (CENTER.x + 150, CENTER.y + 13),
+                  self.small, MUTED)
+        for k, r in enumerate(self.room_rects):
+            room = self.rooms[k]
+            st = room["state"]
+            pygame.draw.rect(surf, ROOM_FILL[st], r, border_radius=10)
+            pygame.draw.rect(surf, ROOM_EDGE[st], r, 2, border_radius=10)
+            self.text(surf, f"OR {k + 1}", (r.x + 12, r.y + 8), self.bold)
+            badge = {"idle": "IDLE", "surgery": "SURGERY", "emergency": "EMERGENCY", "turnover": "TURNOVER"}[st]
+            b = self.text(surf, badge, (r.right - 12, r.y + 10), self.tiny, (255, 255, 255), "topright")
+            pygame.draw.rect(surf, ROOM_EDGE[st], b.inflate(10, 4), border_radius=6)
+            self.text(surf, badge, (r.right - 12, r.y + 10), self.tiny, (255, 255, 255), "topright")
+            # operating table
+            pygame.draw.rect(surf, (200, 208, 218), (r.x + 18, r.y + 52, 44, 28), border_radius=5)
+            bar = pygame.Rect(r.x + 12, r.bottom - 30, r.w - 24, 12)
+            pygame.draw.rect(surf, (225, 230, 236), bar, border_radius=6)
+            x_text = r.x + 74
+            if st in ("surgery", "emergency"):
+                case = self.cases[room["case"]]
+                done = self.elapsed.get(case.name, 0.0) + self.now - room["t0"]
+                frac = done / case.planned_dur
+                tname = "emergency" if case.kind == "emergency" else TYPE_NAMES[case.stype]
+                self.text(surf, f"{case.name}  ({tname})", (x_text, r.y + 44), self.font)
+                self.text(surf, f"started {clock(case.start)}", (x_text, r.y + 64), self.small, MUTED)
+                self.text(surf, f"planned {case.planned_dur:.0f} min", (x_text, r.y + 80), self.small, MUTED)
+                if case.name in self.preempted:
+                    self.text(surf, f"preempted {self.preempted[case.name]}x", (x_text, r.y + 96), self.small, RESUME)
+                col = EMERG if frac > 1 else (GOOD if case.kind == "elective" else (200, 90, 80))
+                fill = bar.copy()
+                fill.w = int(bar.w * min(frac, 1))
+                pygame.draw.rect(surf, col, fill, border_radius=6)
+                msg = (f"{done:.0f} / {case.planned_dur:.0f} min" if frac <= 1
+                       else f"{done - case.planned_dur:.0f} min over plan")
+                self.text(surf, msg, (bar.x, bar.y - 4), self.small, EMERG if frac > 1 else INK, "bottomleft")
+            elif st == "turnover":
+                frac = (self.now - room["t0"]) / max(room["t1"] - room["t0"], 1e-9)
+                fill = bar.copy()
+                fill.w = int(bar.w * min(frac, 1))
+                pygame.draw.rect(surf, TURN, fill, border_radius=6)
+                for i in range(0, fill.w, 12):            # moving cleaning stripes
+                    x = bar.x + (i + int(self.real_time * 30)) % max(fill.w, 1)
+                    pygame.draw.line(surf, (255, 255, 255), (x, bar.y + 2), (x + 5, bar.bottom - 2), 2)
+                self.text(surf, f"cleaning after {room['case']}", (x_text, r.y + 50), self.font)
+                self.text(surf, f"{self.now - room['t0']:.0f} / {room['t1'] - room['t0']:.0f} min",
+                          (bar.x, bar.y - 4), self.small, INK, "bottomleft")
+            else:
+                nxt = [c for c in self.model.electives if c.room == k and c.planned_start > self.now - 1e-9
+                       and c.name not in self.tokens and c.name not in self.cancel_time]
+                nxt = min(nxt, key=lambda c: c.planned_start, default=None)
+                self.text(surf, "ready", (x_text, r.y + 50), self.font, GOOD)
+                if nxt:
+                    self.text(surf, f"next: {nxt.name} at {clock(nxt.planned_start)}", (x_text, r.y + 70),
+                              self.small, MUTED)
+        y = CENTER.bottom - 30
+        self.text(surf, "Recovery", (CENTER.x + 14, y), self.bold, GOOD, "midleft")
+        pygame.draw.line(surf, BORDER, (CENTER.x + 12, CENTER.bottom - 58), (CENTER.right - 12, CENTER.bottom - 58))
+
+    def draw_stats(self, surf):
+        self.panel(surf, RIGHT, "Statistics so far")
+        n = self.cfg.n_ors
+        util = (sum(m.integral(0, self.now, lambda x: (x > 0).astype(float)) for m in self.model.room_mon)
+                / (n * self.now) if self.now > 0 else 0.0)
+        mean = lambda v: f"{np.mean(v):.1f} min" if v else "-"
+        rows = [
+            ("Electives (today's list)", f"{len(self.model.electives)}"),
+            ("Surgeries completed", f"{self.done}"),
+            ("Emergencies arrived", f"{self.n_emerg}"),
+            ("Preemptions", f"{self.n_preempt}"),
+            ("Cancelled electives", f"{self.n_cancel}"),
+            ("Finished after 18:00", f"{self.n_late}"),
+            ("Avg elective start delay", mean(self.d_el)),
+            ("Avg emergency delay", mean(self.d_em)),
+            ("OR utilisation so far", f"{util:.1%}"),
+        ]
+        y = RIGHT.y + 40
+        for label, val in rows:
+            self.text(surf, label, (RIGHT.x + 14, y), self.font, MUTED)
+            self.text(surf, val, (RIGHT.right - 14, y), self.bold, INK, "topright")
+            y += 24
+        # live chart of Q(t) and B(t)
+        ch = pygame.Rect(RIGHT.x + 14, y + 22, RIGHT.w - 28, RIGHT.bottom - y - 36)
+        pygame.draw.rect(surf, (246, 248, 251), ch, border_radius=6)
+        ymax = n + 1
+        idx = int(min(self.now, self.tmax))
+        sx = lambda t: ch.x + ch.w * t / self.tmax
+        sy = lambda v: ch.bottom - 4 - (ch.h - 8) * v / ymax
+        for v in range(1, ymax + 1):
+            pygame.draw.line(surf, (230, 234, 240), (ch.x, sy(v)), (ch.right, sy(v)))
+        pygame.draw.line(surf, (160, 170, 180), (sx(self.cfg.regular_end), ch.y), (sx(self.cfg.regular_end), ch.bottom))
+        for arr, col in ((self.g_busy, (27, 79, 114)), (self.g_qel, TYPE_COL[1]), (self.g_qres, RESUME),
+                         (self.g_qem, EMERG)):
+            if idx >= 1:
+                pts = [(sx(t), sy(arr[t])) for t in range(0, idx + 1, 2)]
+                if len(pts) > 1:
+                    pygame.draw.lines(surf, col, False, pts, 2)
+        x = ch.x
+        for label, col in (("B(t) busy ORs", (27, 79, 114)), ("Q elective", TYPE_COL[1]),
+                           ("Q resume", RESUME), ("Q emerg.", EMERG)):
+            pygame.draw.rect(surf, col, (x, ch.y - 14, 10, 10))
+            x = self.text(surf, label, (x + 13, ch.y - 16), self.small, MUTED).right + 9
+
+    def draw_gantt(self, surf):
+        self.panel(surf, GANTT, "Schedule: planned (dashed, upper half) vs actual (filled, lower half)")
+        n = self.cfg.n_ors
+        x0, x1 = GANTT.x + 64, GANTT.right - 16
+        top, bottom = GANTT.y + 40, GANTT.bottom - 26
+        rh = (bottom - top) / n
+        sx = lambda t: x0 + (x1 - x0) * t / self.tmax
+        for hh in range(0, int(self.tmax) + 1, 60):
+            pygame.draw.line(surf, (235, 238, 243), (sx(hh), top), (sx(hh), bottom))
+            self.text(surf, clock(hh), (sx(hh), bottom + 3), self.small, MUTED, "midtop")
+        pygame.draw.line(surf, INK, (sx(self.cfg.regular_end), top - 6), (sx(self.cfg.regular_end), bottom), 2)
+        for k in range(n):
+            y = top + k * rh
+            self.text(surf, f"OR {k + 1}", (GANTT.x + 14, y + rh / 2), self.font, INK, "midleft")
+            pygame.draw.line(surf, (235, 238, 243), (x0, y + rh), (x1, y + rh))
+        for c in self.model.electives:
+            y = top + c.room * rh
+            r = pygame.Rect(sx(c.planned_start), y + 4, sx(c.planned_dur) - x0, rh * 0.42)
+            self._dashed_rect(surf, TYPE_COL[c.stype], r)
+            if r.w > 34:
+                self.text(surf, c.name, (r.x + 4, r.centery), self.small, MUTED, "midleft")
+            if c.name in self.cancel_time and self.cancel_time[c.name] <= self.now:
+                pygame.draw.line(surf, EMERG, r.topleft, r.bottomright, 2)
+                pygame.draw.line(surf, EMERG, r.bottomleft, r.topright, 2)
+        for c in self.cases.values():
+            col = EMERG if c.kind == "emergency" else TYPE_COL[c.stype]
+            segs = list(c.segments)
+            k_now = [k for k, room in enumerate(self.rooms) if room["case"] == c.name and room["state"] != "turnover"]
+            segs = [(k, a, min(b, self.now)) for k, a, b in segs if a < self.now]
+            for k, a, b in segs:
+                y = top + k * rh + rh * 0.5
+                pygame.draw.rect(surf, col, (sx(a), y, max(1, sx(b) - sx(a)), rh * 0.42))
+                if sx(b) - sx(a) > 34:
+                    self.text(surf, c.name, (sx(a) + 4, y + rh * 0.21), self.tiny, (255, 255, 255), "midleft")
+            if not c.cancelled and c.end < self.now and not k_now:
+                k = c.segments[-1][0]
+                b = min(c.end + c.turnover, self.now)
+                pygame.draw.rect(surf, TURN, (sx(c.end), top + k * rh + rh * 0.5, max(1, sx(b) - sx(c.end)), rh * 0.42))
+            if c.kind == "emergency" and c.arrival <= self.now:
+                pygame.draw.polygon(surf, EMERG, [(sx(c.arrival), top - 2), (sx(c.arrival) - 5, top - 11),
+                                                  (sx(c.arrival) + 5, top - 11)])
+        pygame.draw.line(surf, (231, 76, 60), (sx(self.now), top - 8), (sx(self.now), bottom), 2)
+
+    def _dashed_rect(self, surf, col, r):
+        for (ax, ay), (bx, by) in ((r.topleft, r.topright), (r.bottomleft, r.bottomright),
+                                   (r.topleft, r.bottomleft), (r.topright, r.bottomright)):
+            length = max(abs(bx - ax), abs(by - ay))
+            for d in range(0, int(length), 8):
+                e = min(d + 4, length)
+                pygame.draw.line(surf, col, (lerp(ax, bx, d / length), lerp(ay, by, d / length)),
+                                 (lerp(ax, bx, e / length), lerp(ay, by, e / length)), 2)
+
+    def draw(self, surf):
+        surf.fill(BG)
+        self.draw_header(surf)
+        self.draw_left(surf)
+        self.draw_rooms(surf)
+        self.draw_stats(surf)
+        self.draw_gantt(surf)
+        for name, tok in self.tokens.items():
+            self.draw_token(surf, tok, label=name not in self.cancelled)
+            if name in self.cancelled:
+                pygame.draw.line(surf, EMERG, (tok.x - 7, tok.y - 7), (tok.x + 7, tok.y + 7), 3)
+                pygame.draw.line(surf, EMERG, (tok.x - 7, tok.y + 7), (tok.x + 7, tok.y - 7), 3)
+            elif name in self.resume_q:
+                self.text(surf, f"OR{self.cases[name].segments[-1][0] + 1}", (tok.x, tok.y + 16),
+                          self.small, RESUME, "midtop")
+        if self.paused and self.now >= self.T:
+            box = pygame.Rect(0, 0, 520, 64)
+            box.center = (CENTER.centerx, CENTER.y + 26)
+            pygame.draw.rect(surf, (27, 50, 79), box, border_radius=10)
+            self.text(surf, f"Day finished at {clock(self.T)}", (box.centerx, box.y + 8), self.bold,
+                      (255, 255, 255), "midtop")
+            self.text(surf, "R = replay   N = new day   P / 3 4 5 / B = change factors", (box.centerx, box.y + 36),
+                      self.small, (190, 205, 225), "midtop")
+
+    # ---- keyboard -----------------------------------------------------------
+    def handle_key(self, key):
+        cfg = self.cfg
+        if key == pygame.K_SPACE:
+            self.paused = not self.paused
+            if not self.paused and self.now >= self.T + 15:
+                self.seek(0.0)
+        elif key == pygame.K_UP:
+            self.speed_idx = min(self.speed_idx + 1, len(SPEEDS) - 1)
+        elif key == pygame.K_DOWN:
+            self.speed_idx = max(self.speed_idx - 1, 0)
+        elif key == pygame.K_r:
+            self.seek(0.0)
+            self.paused = False
+        elif key == pygame.K_n:
+            self.load(cfg, int(np.random.default_rng().integers(0, 10_000)))
+            self.paused = False
+        elif key == pygame.K_p:
+            self.load(replace(cfg, policy="next_gap" if cfg.policy == "preempt" else "preempt"), self.seed, self.now)
+        elif key == pygame.K_b:
+            self.load(replace(cfg, buffer=30.0 if cfg.buffer == 15.0 else 15.0), self.seed, self.now)
+        elif key in (pygame.K_3, pygame.K_4, pygame.K_5):
+            self.load(replace(cfg, n_ors=int(pygame.key.name(key))), self.seed, self.now)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="2D animation of the OR scheduling SimPy model")
+    ap.add_argument("--ors", type=int, default=4, choices=(3, 4, 5))
+    ap.add_argument("--buffer", type=float, default=15.0)
+    ap.add_argument("--policy", default="preempt", choices=("preempt", "next_gap"))
+    ap.add_argument("--seed", type=int, default=66)
+    ap.add_argument("--speed", type=int, default=3, help="index into SPEEDS %s" % SPEEDS)
+    ap.add_argument("--screenshot", help="render one frame at --at minutes to this PNG and exit")
+    ap.add_argument("--at", type=float, default=330.0)
+    args = ap.parse_args()
+
+    cfg = Config(n_ors=args.ors, buffer=args.buffer, policy=args.policy)
+    if args.screenshot:
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    pygame.init()
+    screen = pygame.display.set_mode((W, H))
+    pygame.display.set_caption("OR Scheduling - SimPy animation")
+    anim = Animator(cfg, args.seed, args.speed)
+
+    if args.screenshot:
+        anim.seek(args.at)
+        anim.paused = True
+        anim.step(0.0)
+        anim.draw(screen)
+        pygame.image.save(screen, args.screenshot)
+        pygame.quit()
+        return
+
+    timer = pygame.time.Clock()
+    running = True
+    while running:
+        dt = timer.tick(60) / 1000.0
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
+                running = False
+            elif event.type == pygame.KEYDOWN:
+                anim.handle_key(event.key)
+        anim.step(dt)
+        anim.draw(screen)
+        pygame.display.flip()
+    pygame.quit()
+
+
+if __name__ == "__main__":
+    main()

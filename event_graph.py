@@ -1,0 +1,110 @@
+"""Draws the event graph of the OR scheduling model (Schruben notation) -> event_graph.png"""
+import matplotlib.pyplot as plt
+from matplotlib.patches import Circle, FancyArrowPatch
+
+R = 1.0                                   # vertex radius (data units)
+XLIM, YLIM, FIG_W = (-0.8, 19.8), (-4.0, 14.6), 16.0
+PPU = FIG_W * 72 / (XLIM[1] - XLIM[0])    # points per data unit
+
+NODES = {
+    # key: (x, y, label, state change)
+    "run":     (0.5, 5.5, "Run", "S_k = idle\nQ = R = 0"),
+    "eready":  (4.6, 8.6, "Elective\nReady", "Q_k += 1"),
+    "estart":  (9.0, 8.6, "Start\nElective", "Q_k -= 1\nS_k = surgery"),
+    "cancel":  (9.0, 12.6, "Cancel", "S_k = idle\ncancelled += 1"),
+    "earr":    (4.6, 2.4, "Emergency\nArrival", "Q_E += 1"),
+    "eqstart": (9.0, 2.4, "Start\nEmergency", "Q_E -= 1\nS_k = surgery"),
+    "preempt": (6.8, -1.2, "Preempt", "R_k += 1\nsave r_i"),
+    "esurg":   (13.6, 5.5, "End\nSurgery", "S_k = turnover\nlate += (t>18:00)"),
+    "eturn":   (18.2, 5.5, "End\nTurnover", "S_k = idle"),
+    "resume":  (13.6, 10.4, "Resume\nElective", "R_k -= 1\nS_k = surgery"),
+}
+EMERGENCY_NODES = ("earr", "eqstart", "preempt")
+
+# (from, to, delay, condition, curvature, dashed, label position s, label offset (dx, dy))
+EDGES = [
+    ("run", "eready", "a_i (planned start)", "", 0.0, False, 0.5, (-1.1, 0.3)),
+    ("run", "earr", "t_A ~ Exp(180)", "", 0.0, False, 0.5, (-0.9, -0.3)),
+    ("eready", "estart", "", "(S_k = idle)", 0.0, False, 0.5, (0, 0.34)),
+    ("estart", "cancel", "", "(t + p_i > 18:30)", -0.45, False, 0.5, (-1.2, 0)),
+    ("cancel", "estart", "", "(Q_k > 0)", -0.45, False, 0.5, (0.9, 0)),
+    ("estart", "esurg", "d_i ~ LN(type)", "(not cancelled)", 0.0, False, 0.42, (-1.0, -0.45)),
+    ("earr", "eqstart", "", "(some OR idle)", 0.0, False, 0.5, (0, 0.34)),
+    ("earr", "preempt", "", "(preempt policy &\nno OR idle &\nelective in surgery)", 0.0, False, 0.5, (-1.9, -0.2)),
+    ("preempt", "eqstart", "", "", 0.0, False, 0.5, (0, 0)),
+    ("preempt", "esurg", "cancelling edge:\nEndSurgery of the\npreempted elective", "", 0.22, True, 0.5, (2.3, -1.3)),
+    ("eqstart", "esurg", "d_E ~ LN(90, 45)", "", 0.0, False, 0.5, (-0.65, 0.35)),
+    ("esurg", "eturn", "tau ~ Tri(15,25,35)", "", 0.0, False, 0.5, (0, 0.4)),
+    ("eturn", "eqstart", "", "(Q_E > 0)", -0.32, False, 0.5, (0, 0)),
+    ("eturn", "resume", "", "(Q_E = 0 &\nR_k > 0)", 0.3, False, 0.5, (0.55, 0.25)),
+    ("eturn", "estart", "", "(Q_E = 0 & R_k = 0\n& Q_k > 0)", 0.2, False, 0.3, (0.0, 0.9)),
+    ("resume", "esurg", "r_i", "", 0.0, False, 0.3, (-0.45, 0)),
+]
+
+INK, COND = "#1f3b57", "#8b1e1e"
+
+
+def _point_on_arc(p0, p1, rad, s):
+    """Point at fraction s along a matplotlib arc3 connection (quadratic Bezier)."""
+    (x0, y0), (x1, y1) = p0, p1
+    cx = (x0 + x1) / 2 + rad * (y1 - y0)
+    cy = (y0 + y1) / 2 - rad * (x1 - x0)
+    return ((1 - s) ** 2 * x0 + 2 * (1 - s) * s * cx + s ** 2 * x1,
+            (1 - s) ** 2 * y0 + 2 * (1 - s) * s * cy + s ** 2 * y1)
+
+
+def draw(path="event_graph.png", dpi=160):
+    fig, ax = plt.subplots(figsize=(FIG_W, FIG_W * (YLIM[1] - YLIM[0]) / (XLIM[1] - XLIM[0])))
+    ax.set_xlim(*XLIM)
+    ax.set_ylim(*YLIM)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+    for key, (x, y, label, change) in NODES.items():
+        fc = "#fde4e4" if key in EMERGENCY_NODES else "#dfeaf6"
+        ax.add_patch(Circle((x, y), R, fc=fc, ec=INK, lw=1.8, zorder=3))
+        ax.text(x, y + 0.22, label, ha="center", va="bottom", fontsize=10.5, weight="bold", zorder=4,
+                linespacing=1.0)
+        ax.text(x, y + 0.12, "{" + change + "}", ha="center", va="top", fontsize=7.6, color="#333",
+                zorder=4, linespacing=1.05)
+
+    # self-loop on EmergencyArrival
+    x, y = NODES["earr"][:2]
+    ax.add_patch(FancyArrowPatch((x - 0.6, y + 0.8), (x + 0.6, y + 0.8),
+                                 connectionstyle="arc3,rad=-1.6", arrowstyle="-|>", mutation_scale=16,
+                                 lw=1.5, color=INK, zorder=2))
+    ax.text(x, y + 2.35, "t_A ~ Exp(180)\n(t + t_A < 18:00)", ha="center", va="bottom", fontsize=9,
+            zorder=5, bbox=dict(fc="white", ec="none", pad=0.4))
+
+    for a, b, delay, cond, rad, dashed, s, (dx, dy) in EDGES:
+        p0, p1 = NODES[a][:2], NODES[b][:2]
+        ax.add_patch(FancyArrowPatch(p0, p1, connectionstyle=f"arc3,rad={rad}", arrowstyle="-|>",
+                                     mutation_scale=16, lw=1.5, color=INK,
+                                     linestyle="--" if dashed else "-",
+                                     shrinkA=R * PPU, shrinkB=R * PPU + 1.5, zorder=2))
+        lx, ly = _point_on_arc(p0, p1, rad, s)
+        if delay:
+            ax.text(lx + dx, ly + dy + (0.02 if cond else 0), delay, ha="center",
+                    va="bottom" if cond else "center", fontsize=9, zorder=5,
+                    bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
+        if cond:
+            ax.text(lx + dx, ly + dy - (0.02 if delay else 0), cond, ha="center",
+                    va="top" if delay else "center", fontsize=9, color=COND, zorder=5,
+                    bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
+
+    ax.text(XLIM[0] + 0.1, YLIM[0] + 0.15,
+            "Vertex = event, {..} = state change.  Edge: black = time delay, red (..) = condition, "
+            "dashed = cancelling edge; an edge without a delay label has delay 0.\n"
+            "State: S_k = status of OR k (idle / surgery / turnover), Q_k = electives ready for OR k, "
+            "Q_E = waiting emergencies, R_k = preempted electives waiting in OR k.\n"
+            "a_i = planned start of elective i, p_i = its planned duration (type mean), "
+            "r_i = remaining surgery time of a preempted elective, k = OR of the case.",
+            fontsize=9, va="bottom", color="#222")
+    ax.set_title("Event Graph - Hospital Operating Room (OR) Scheduling", fontsize=15, weight="bold")
+    fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    return path
+
+
+if __name__ == "__main__":
+    print(draw())
