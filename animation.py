@@ -343,8 +343,12 @@ class Animator:
     def draw_stats(self, surf):
         self.panel(surf, RIGHT, "Statistics so far")
         n = self.cfg.n_ors
-        util = (sum(m.integral(0, self.now, lambda x: (x > 0).astype(float)) for m in self.model.room_mon)
-                / (n * self.now) if self.now > 0 else 0.0)
+        R = self.cfg.regular_end
+        busy = lambda a, b: sum(m.integral(a, b, lambda x: (x > 0).astype(float)) for m in self.model.room_mon)
+        # same definitions as the notebook: util_regular over 08:00-18:00, util_day over 08:00-end of day
+        t_reg = min(self.now, R)
+        util_reg = busy(0, t_reg) / (n * t_reg) if t_reg > 0 else 0.0
+        util_day = busy(0, self.now) / (n * self.now) if self.now > 0 else 0.0
         mean = lambda v: f"{np.mean(v):.1f} min" if v else "-"
         rows = [
             ("Electives (today's list)", f"{len(self.model.electives)}"),
@@ -355,30 +359,38 @@ class Animator:
             ("Finished after 18:00", f"{self.n_late}"),
             ("Avg elective start delay", mean(self.d_el)),
             ("Avg emergency delay", mean(self.d_em)),
-            ("OR utilisation so far", f"{util:.1%}"),
+            (f"OR utilisation 08:00-{clock(t_reg)}", f"{util_reg:.1%}"),
+            ("OR utilisation incl. overtime", f"{util_day:.1%}" if self.now > R else "-"),
         ]
-        y = RIGHT.y + 40
+        y = RIGHT.y + 38
         for label, val in rows:
             self.text(surf, label, (RIGHT.x + 14, y), self.font, MUTED)
             self.text(surf, val, (RIGHT.right - 14, y), self.bold, INK, "topright")
-            y += 24
-        # live chart of Q(t) and B(t)
-        ch = pygame.Rect(RIGHT.x + 14, y + 22, RIGHT.w - 28, RIGHT.bottom - y - 36)
+            y += 22
+        # live chart of Q(t) and B(t), with a time axis (hours) and a number axis
+        ch = pygame.Rect(RIGHT.x + 30, y + 22, RIGHT.w - 44, RIGHT.bottom - y - 44)
         pygame.draw.rect(surf, (246, 248, 251), ch, border_radius=6)
         ymax = n + 1
         idx = int(min(self.now, self.tmax))
         sx = lambda t: ch.x + ch.w * t / self.tmax
         sy = lambda v: ch.bottom - 4 - (ch.h - 8) * v / ymax
-        for v in range(1, ymax + 1):
-            pygame.draw.line(surf, (230, 234, 240), (ch.x, sy(v)), (ch.right, sy(v)))
+        for v in range(0, ymax + 1):
+            if v:
+                pygame.draw.line(surf, (230, 234, 240), (ch.x, sy(v)), (ch.right, sy(v)))
+            if v % 2 == 0 or ymax <= 4:
+                self.text(surf, str(v), (ch.x - 5, sy(v)), self.small, MUTED, "midright")
+        for hh in range(0, int(self.tmax) + 1, 120):
+            pygame.draw.line(surf, (200, 208, 218), (sx(hh), ch.bottom), (sx(hh), ch.bottom + 3))
+            self.text(surf, clock(hh)[:2], (sx(hh), ch.bottom + 3), self.small, MUTED, "midtop")
         pygame.draw.line(surf, (160, 170, 180), (sx(self.cfg.regular_end), ch.y), (sx(self.cfg.regular_end), ch.bottom))
+        pygame.draw.line(surf, (231, 76, 60), (sx(min(self.now, self.tmax)), ch.y), (sx(min(self.now, self.tmax)), ch.bottom), 1)
         for arr, col in ((self.g_busy, (27, 79, 114)), (self.g_qel, TYPE_COL[1]), (self.g_qres, RESUME),
                          (self.g_qem, EMERG)):
             if idx >= 1:
                 pts = [(sx(t), sy(arr[t])) for t in range(0, idx + 1, 2)]
                 if len(pts) > 1:
                     pygame.draw.lines(surf, col, False, pts, 2)
-        x = ch.x
+        x = RIGHT.x + 14
         for label, col in (("B(t) busy ORs", (27, 79, 114)), ("Q elective", TYPE_COL[1]),
                            ("Q resume", RESUME), ("Q emerg.", EMERG)):
             pygame.draw.rect(surf, col, (x, ch.y - 14, 10, 10))
@@ -386,6 +398,7 @@ class Animator:
 
     def draw_gantt(self, surf):
         self.panel(surf, GANTT, "Schedule: planned (dashed, upper half) vs actual (filled, lower half)")
+        self.draw_legend(surf, GANTT.right - 16, GANTT.y + 12)
         n = self.cfg.n_ors
         x0, x1 = GANTT.x + 64, GANTT.right - 16
         top, bottom = GANTT.y + 40, GANTT.bottom - 26
@@ -427,6 +440,25 @@ class Animator:
                                                   (sx(c.arrival) + 5, top - 11)])
         pygame.draw.line(surf, (231, 76, 60), (sx(self.now), top - 8), (sx(self.now), bottom), 2)
 
+    def draw_legend(self, surf, right, y):
+        """Colour key for patients (tokens) and Gantt bars, drawn right-aligned ending at x = right."""
+        items = [("short", TYPE_COL[0], "fill"), ("medium", TYPE_COL[1], "fill"), ("long", TYPE_COL[2], "fill"),
+                 ("emergency", EMERG, "fill"), ("turnover", TURN, "fill"), ("planned", INK, "dash"),
+                 ("now", (231, 76, 60), "line")]
+        imgs = [self.small.render(label, True, INK) for label, _, _ in items]
+        width = sum(14 + 5 + img.get_width() for img in imgs) + 16 * (len(items) - 1)
+        x = right - width
+        for (label, col, kind), img in zip(items, imgs):
+            box = pygame.Rect(x, y + 2, 14, 12)
+            if kind == "fill":
+                pygame.draw.rect(surf, col, box, border_radius=3)
+            elif kind == "dash":
+                self._dashed_rect(surf, TYPE_COL[1], box)
+            else:
+                pygame.draw.line(surf, col, (box.centerx, box.y - 1), (box.centerx, box.bottom + 1), 2)
+            surf.blit(img, img.get_rect(midleft=(box.right + 5, box.centery)))
+            x = box.right + 5 + img.get_width() + 16
+
     def _dashed_rect(self, surf, col, r):
         for (ax, ay), (bx, by) in ((r.topleft, r.topright), (r.bottomleft, r.bottomright),
                                    (r.topleft, r.bottomleft), (r.topright, r.bottomright)):
@@ -453,7 +485,7 @@ class Animator:
                           self.small, RESUME, "midtop")
         if self.paused and self.now >= self.T:
             box = pygame.Rect(0, 0, 520, 64)
-            box.center = (CENTER.centerx, CENTER.y + 26)
+            box.center = (CENTER.centerx, CENTER.centery)       # over the (idle) rooms, not over the titles
             pygame.draw.rect(surf, (27, 50, 79), box, border_radius=10)
             self.text(surf, f"Day finished at {clock(self.T)}", (box.centerx, box.y + 8), self.bold,
                       (255, 255, 255), "midtop")
