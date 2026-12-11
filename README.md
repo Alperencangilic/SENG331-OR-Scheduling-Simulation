@@ -10,6 +10,7 @@ turnover between cases, random emergencies (preempt vs. next-gap policy), cancel
 | `event_graph.py` / `event_graph.png` | Event graph figure |
 | `animation.py` | 2D pygame animation of the simulation (bonus) |
 | `animation_screenshot.png` | Screenshot of the animation |
+| `animation_summary.png` | End-of-day summary card of the animation |
 
 ## Run
 

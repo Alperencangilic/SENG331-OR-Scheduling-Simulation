@@ -295,6 +295,13 @@ class Animator:
             b = self.text(surf, badge, (r.right - 12, r.y + 10), self.tiny, (255, 255, 255), "topright")
             pygame.draw.rect(surf, ROOM_EDGE[st], b.inflate(10, 4), border_radius=6)
             self.text(surf, badge, (r.right - 12, r.y + 10), self.tiny, (255, 255, 255), "topright")
+            # utilisation of this OR so far (busy = surgery or turnover), as a small bar under the badge
+            u = self.model.room_mon[k].integral(0, self.now, lambda x: (x > 0).astype(float)) / self.now \
+                if self.now > 0 else 0.0
+            ub = pygame.Rect(r.right - 12 - 64, r.y + 34, 64, 6)
+            pygame.draw.rect(surf, (255, 255, 255), ub, border_radius=3)
+            pygame.draw.rect(surf, (27, 79, 114), (ub.x, ub.y, max(1, int(ub.w * u)), ub.h), border_radius=3)
+            self.text(surf, f"busy {u:.0%}", (ub.x - 6, ub.centery), self.small, MUTED, "midright")
             # operating table
             pygame.draw.rect(surf, (200, 208, 218), (r.x + 18, r.y + 52, 44, 28), border_radius=5)
             bar = pygame.Rect(r.x + 12, r.bottom - 30, r.w - 24, 12)
@@ -348,7 +355,8 @@ class Animator:
         # same definitions as the notebook: util_regular over 08:00-18:00, util_day over 08:00-end of day
         t_reg = min(self.now, R)
         util_reg = busy(0, t_reg) / (n * t_reg) if t_reg > 0 else 0.0
-        util_day = busy(0, self.now) / (n * self.now) if self.now > 0 else 0.0
+        t_day = min(self.now, self.T)                 # the day ends when the last OR is free (notebook: day_end)
+        util_day = busy(0, t_day) / (n * t_day) if t_day > 0 else 0.0
         mean = lambda v: f"{np.mean(v):.1f} min" if v else "-"
         rows = [
             ("Electives (today's list)", f"{len(self.model.electives)}"),
@@ -484,13 +492,78 @@ class Animator:
                 self.text(surf, f"OR{self.cases[name].segments[-1][0] + 1}", (tok.x, tok.y + 16),
                           self.small, RESUME, "midtop")
         if self.paused and self.now >= self.T:
-            box = pygame.Rect(0, 0, 520, 64)
-            box.center = (CENTER.centerx, CENTER.centery)       # over the (idle) rooms, not over the titles
-            pygame.draw.rect(surf, (27, 50, 79), box, border_radius=10)
-            self.text(surf, f"Day finished at {clock(self.T)}", (box.centerx, box.y + 8), self.bold,
-                      (255, 255, 255), "midtop")
-            self.text(surf, "R = replay   N = new day   P / 3 4 5 / B = change factors", (box.centerx, box.y + 36),
-                      self.small, (190, 205, 225), "midtop")
+            self.draw_summary(surf)
+
+    def draw_summary(self, surf):
+        """End-of-day summary card over the operating-room panel (same numbers as the notebook's summary())."""
+        cfg, res, R = self.cfg, self.model.result, self.cfg.regular_end
+        S = CENTER.inflate(-8, -8)
+        shadow = pygame.Surface((S.w + 6, S.h + 6), pygame.SRCALPHA)
+        pygame.draw.rect(shadow, (15, 23, 42, 35), shadow.get_rect(), border_radius=14)
+        surf.blit(shadow, (S.x - 3, S.y))
+        pygame.draw.rect(surf, PANEL, S, border_radius=12)
+        pygame.draw.rect(surf, BORDER, S, 1, border_radius=12)
+        head = pygame.Rect(S.x, S.y, S.w, 54)
+        pygame.draw.rect(surf, (27, 50, 79), head, border_top_left_radius=12, border_top_right_radius=12)
+        self.text(surf, f"Day summary  -  last OR free at {clock(self.T)}", (S.x + 18, S.y + 8), self.bold,
+                  (255, 255, 255))
+        self.text(surf, f"{cfg.n_ors} ORs  |  buffer {cfg.buffer:g} min  |  policy: {cfg.policy}  |  seed {self.seed}",
+                  (S.x + 18, S.y + 31), self.small, (190, 205, 225))
+
+        # key figures (tiles)
+        done = sum(not c.cancelled for c in self.model.electives) + len(self.model.emergencies)
+        fmt = lambda v, unit="": "-" if v != v else f"{v:.1f}{unit}"          # v != v -> NaN
+        tiles = [
+            ("Surgeries done", f"{done}", INK), ("Cancelled", f"{res['n_cancelled']}", EMERG if res["n_cancelled"] else INK),
+            ("Finished after 18:00", f"{res['n_late']}", TURN if res["n_late"] else INK),
+            ("Overtime (all ORs)", f"{res['overtime']:.0f} min", INK),
+            ("Avg elective delay", fmt(res["delay_elective"], " min"), INK),
+            ("Avg emergency delay", fmt(res["delay_emergency"], " min"), INK),
+            ("Preemptions", f"{res['n_preemptions']}", RESUME),
+            ("OR util. 08:00-18:00", f"{res['util_regular']:.1%}", (27, 79, 114)),
+        ]
+        gap, cols = 10, 4
+        tw = (S.w - 36 - gap * (cols - 1)) / cols
+        for i, (label, val, col) in enumerate(tiles):
+            rr, cc = divmod(i, cols)
+            t = pygame.Rect(int(S.x + 18 + cc * (tw + gap)), S.y + 66 + rr * 66, int(tw), 56)
+            pygame.draw.rect(surf, (246, 248, 251), t, border_radius=8)
+            self.text(surf, label, (t.x + 10, t.y + 7), self.small, MUTED)
+            self.text(surf, val, (t.x + 10, t.y + 24), self.bold, col)
+
+        # utilisation of each OR during regular hours: surgery / turnover / idle, plus overtime minutes
+        y = S.y + 66 + 2 * 66 + 6
+        self.text(surf, "Utilisation per OR, 08:00-18:00", (S.x + 18, y), self.bold)
+        x0, x1 = S.x + 70, S.right - 178
+        rows_h = min(32, (S.bottom - 70 - (y + 28)) / cfg.n_ors)
+        for k, mon in enumerate(self.model.room_mon):
+            yy = y + 28 + k * rows_h
+            surg = mon.integral(0, R, lambda x: (x == SURGERY).astype(float)) / R
+            turn = mon.integral(0, R, lambda x: (x == TURNOVER).astype(float)) / R
+            over = mon.integral(R, max(R, self.T), lambda x: (x > 0).astype(float))
+            self.text(surf, f"OR {k + 1}", (S.x + 18, yy + 8), self.font, INK, "midleft")
+            bar = pygame.Rect(x0, yy, x1 - x0, 16)
+            pygame.draw.rect(surf, (230, 234, 240), bar, border_radius=4)
+            ws, wt = int(bar.w * min(1.0, surg)), int(bar.w * min(1.0, turn))
+            pygame.draw.rect(surf, TYPE_COL[1], (bar.x, bar.y, ws, bar.h), border_top_left_radius=4,
+                             border_bottom_left_radius=4)
+            pygame.draw.rect(surf, TURN, (bar.x + ws, bar.y, wt, bar.h))
+            self.text(surf, f"{surg + turn:.0%}", (x1 + 8, yy + 8), self.bold, INK, "midleft")
+            self.text(surf, f"+{over:.0f} min overtime" if over > 0.5 else "no overtime", (x1 + 56, yy + 8),
+                      self.small, TURN if over > 0.5 else MUTED, "midleft")
+        # key + controls
+        ly = int(y + 28 + cfg.n_ors * rows_h + 4)
+        x = S.x + 18
+        for label, col in (("surgery", TYPE_COL[1]), ("turnover (cleaning)", TURN), ("idle", (230, 234, 240))):
+            pygame.draw.rect(surf, col, (x, ly + 2, 12, 12), border_radius=3)
+            x = self.text(surf, label, (x + 17, ly), self.small, MUTED).right + 16
+        p30 = res["pct_delayed_30"]
+        if p30 == p30:                                               # not NaN
+            self.text(surf, f"{p30:.0%} of the electives that were operated started more than 30 min after "
+                            f"their planned time.", (S.x + 18, ly + 26), self.small, INK)
+        pygame.draw.line(surf, BORDER, (S.x + 12, S.bottom - 28), (S.right - 12, S.bottom - 28))
+        self.text(surf, "R or SPACE replay    N new day    P policy, 3 4 5 ORs, B buffer: same day, same patients",
+                  (S.centerx, S.bottom - 14), self.small, MUTED, "center")
 
     # ---- keyboard -----------------------------------------------------------
     def handle_key(self, key):
