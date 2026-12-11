@@ -3,7 +3,7 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, FancyArrowPatch
 
 R = 1.0                                   # vertex radius (data units)
-XLIM, YLIM, FIG_W = (-0.8, 19.8), (-4.0, 14.6), 16.0
+XLIM, YLIM, FIG_W = (-0.8, 19.8), (-4.6, 16.4), 16.0
 PPU = FIG_W * 72 / (XLIM[1] - XLIM[0])    # points per data unit
 
 NODES = {
@@ -11,7 +11,7 @@ NODES = {
     "run":     (0.5, 5.5, "Run", "S_k = idle\nQ = R = 0"),
     "eready":  (4.6, 8.6, "Elective\nReady", "Q_k += 1"),
     "estart":  (9.0, 8.6, "Start\nElective", "Q_k -= 1\nS_k = surgery"),
-    "cancel":  (9.0, 12.6, "Cancel", "S_k = idle\ncancelled += 1"),
+    "cancel":  (6.8, 12.9, "Cancel", "Q_k -= 1\ncancelled += 1"),
     "earr":    (4.6, 2.4, "Emergency\nArrival", "Q_E += 1"),
     "eqstart": (9.0, 2.4, "Start\nEmergency", "Q_E -= 1\nS_k = surgery"),
     "preempt": (6.8, -1.2, "Preempt", "R_k += 1\nsave r_i"),
@@ -25,10 +25,12 @@ EMERGENCY_NODES = ("earr", "eqstart", "preempt")
 EDGES = [
     ("run", "eready", "a_i (planned start)", "", 0.0, False, 0.5, (-1.1, 0.3)),
     ("run", "earr", "t_A ~ Exp(180)", "", 0.0, False, 0.5, (-0.9, -0.3)),
-    ("eready", "estart", "", "(S_k = idle)", 0.0, False, 0.5, (0, 0.34)),
-    ("estart", "cancel", "", "(t + p_i > 18:30)", -0.45, False, 0.5, (-1.2, 0)),
-    ("cancel", "estart", "", "(Q_k > 0)", -0.45, False, 0.5, (0.9, 0)),
-    ("estart", "esurg", "d_i ~ LN(type)", "(not cancelled)", 0.0, False, 0.42, (-1.0, -0.45)),
+    # The cancellation rule is checked when OR k becomes available to the elective at the head of Q_k:
+    # F_k = (t + p_k <= 18:30). Fits -> StartElective, does not fit -> Cancel.
+    ("eready", "estart", "", "(S_k = idle & F_k)", 0.0, False, 0.5, (0, -0.34)),
+    ("eready", "cancel", "", "(S_k = idle\n& not F_k)", 0.0, False, 0.5, (-1.05, 0)),
+    ("cancel", "estart", "", "(Q_k > 0\n& F_k)", 0.0, False, 0.5, (0.85, 0)),
+    ("estart", "esurg", "d_i ~ LN(type)", "", 0.0, False, 0.42, (-1.0, -0.3)),
     ("earr", "eqstart", "", "(some OR idle)", 0.0, False, 0.5, (0, 0.34)),
     ("earr", "preempt", "", "(preempt policy &\nno OR idle &\nelective in surgery)", 0.0, False, 0.5, (-1.9, -0.2)),
     ("preempt", "eqstart", "", "", 0.0, False, 0.5, (0, 0)),
@@ -37,7 +39,8 @@ EDGES = [
     ("esurg", "eturn", "tau ~ Tri(15,25,35)", "", 0.0, False, 0.5, (0, 0.4)),
     ("eturn", "eqstart", "", "(Q_E > 0)", -0.32, False, 0.5, (0, 0)),
     ("eturn", "resume", "", "(Q_E = 0 &\nR_k > 0)", 0.3, False, 0.5, (0.55, 0.25)),
-    ("eturn", "estart", "", "(Q_E = 0 & R_k = 0\n& Q_k > 0)", 0.2, False, 0.3, (0.0, 0.9)),
+    ("eturn", "estart", "", "(Q_E = 0 & R_k = 0\n& Q_k > 0 & F_k)", 0.2, False, 0.3, (0.0, 0.9)),
+    ("eturn", "cancel", "", "(Q_E = 0 & R_k = 0 & Q_k > 0 & not F_k)", 0.62, False, 0.7, (0.3, 0.42)),
     ("resume", "esurg", "r_i", "", 0.0, False, 0.3, (-0.45, 0)),
 ]
 
@@ -68,13 +71,22 @@ def draw(path="event_graph.png", dpi=160):
         ax.text(x, y + 0.12, "{" + change + "}", ha="center", va="top", fontsize=7.6, color="#333",
                 zorder=4, linespacing=1.05)
 
-    # self-loop on EmergencyArrival
-    x, y = NODES["earr"][:2]
-    ax.add_patch(FancyArrowPatch((x - 0.6, y + 0.8), (x + 0.6, y + 0.8),
-                                 connectionstyle="arc3,rad=-1.6", arrowstyle="-|>", mutation_scale=16,
-                                 lw=1.5, color=INK, zorder=2))
-    ax.text(x, y + 2.35, "t_A ~ Exp(180)\n(t + t_A < 18:00)", ha="center", va="bottom", fontsize=9,
-            zorder=5, bbox=dict(fc="white", ec="none", pad=0.4))
+    # self-loops: EmergencyArrival schedules the next arrival; Cancel cancels the next elective in Q_k
+    # if it does not fit either.
+    for key, delay, cond in (("earr", "t_A ~ Exp(180)", "(t + t_A < 18:00)"),
+                             ("cancel", "", "(Q_k > 0 & not F_k)")):
+        x, y = NODES[key][:2]
+        ax.add_patch(FancyArrowPatch((x - 0.6, y + 0.8), (x + 0.6, y + 0.8),
+                                     connectionstyle="arc3,rad=-1.6", arrowstyle="-|>", mutation_scale=16,
+                                     lw=1.5, color=INK, zorder=2))
+        if delay:
+            ax.text(x, y + 2.35, delay, ha="center", va="bottom", fontsize=9, zorder=5,
+                    bbox=dict(fc="white", ec="none", pad=0.3))
+            ax.text(x, y + 2.33, cond, ha="center", va="top", fontsize=9, color=COND, zorder=5,
+                    bbox=dict(fc="white", ec="none", pad=0.3))
+        else:
+            ax.text(x, y + 2.35, cond, ha="center", va="bottom", fontsize=9, color=COND, zorder=5,
+                    bbox=dict(fc="white", ec="none", pad=0.3))
 
     for a, b, delay, cond, rad, dashed, s, (dx, dy) in EDGES:
         p0, p1 = NODES[a][:2], NODES[b][:2]
@@ -97,8 +109,10 @@ def draw(path="event_graph.png", dpi=160):
             "dashed = cancelling edge; an edge without a delay label has delay 0.\n"
             "State: S_k = status of OR k (idle / surgery / turnover), Q_k = electives ready for OR k, "
             "Q_E = waiting emergencies, R_k = preempted electives waiting in OR k.\n"
-            "a_i = planned start of elective i, p_i = its planned duration (type mean), "
-            "r_i = remaining surgery time of a preempted elective, k = OR of the case.",
+            "a_i = planned start of elective i, p_k = planned duration (type mean) of the elective at the head of Q_k, "
+            "r_i = remaining surgery time of a preempted elective, k = OR of the case.\n"
+            "F_k = (t + p_k <= 18:30): the next elective still fits before the overtime limit. It is checked when "
+            "OR k becomes available to it; if it does not fit, the case is cancelled.",
             fontsize=9, va="bottom", color="#222")
     ax.set_title("Event Graph - Hospital Operating Room (OR) Scheduling", fontsize=15, weight="bold")
     fig.savefig(path, dpi=dpi, bbox_inches="tight", facecolor="white")
