@@ -1,5 +1,7 @@
 # SENG 331 Term Project — Project 11: Hospital Operating Room (OR) Scheduling
 
+**Group 11** — Alperen Çangılıç (210201008), Azra İdiz (220205051) · SENG 331, Fall 2026
+
 Discrete-event simulation of an OR suite with SimPy: scheduled elective surgeries with uncertain durations,
 turnover between cases, random emergencies (preempt vs. next-gap policy), cancellations and overtime.
 
