@@ -32,12 +32,16 @@ EMERG = (231, 76, 60)
 TURN = (245, 176, 65)
 RESUME = (142, 68, 173)
 GOOD = (39, 174, 96)
+FLOOR = (222, 228, 236)          # corridor / hallway floor
+FLOOR_LINE = (190, 199, 212)
 ROOM_FILL = {"idle": (234, 247, 237), "surgery": (224, 236, 250), "emergency": (253, 228, 228),
              "turnover": (255, 244, 214)}
 ROOM_EDGE = {"idle": (150, 200, 160), "surgery": (46, 134, 193), "emergency": EMERG, "turnover": TURN}
 
-LEFT = pygame.Rect(16, 72, 330, 500)
-CENTER = pygame.Rect(362, 72, 640, 500)
+LEFT = pygame.Rect(16, 72, 316, 500)
+CENTER = pygame.Rect(376, 72, 626, 500)
+CORRIDOR_X = (LEFT.right + CENTER.x) // 2          # main corridor between holding area and ORs
+WALK_PX = 450                                      # walking speed in px per real second (+ 45 per speed step)
 RIGHT = pygame.Rect(1018, 72, 366, 500)
 GANTT = pygame.Rect(16, 584, W - 32, 262)
 TOKEN_R = 14
@@ -54,6 +58,8 @@ class Token:
         self.tx, self.ty = x, y
         self.alpha = 255
         self.exit_time = None                 # real time when it reached recovery
+        self.loc = None                       # logical place, e.g. ("hold", 2), ("room", 0), ("recovery",)
+        self.path = []                        # waypoints still to walk through before (tx, ty)
 
     @property
     def color(self):
@@ -112,6 +118,7 @@ class Animator:
         self.update_targets()
         for tok in self.tokens.values():
             tok.x, tok.y = tok.tx, tok.ty
+            tok.path = []
         for name in list(self.recovery):
             self.tokens.pop(name, None)
         self.recovery.clear()
@@ -132,9 +139,11 @@ class Animator:
         case = self.cases[name]
         if e["ev"] == "ready":
             self.tokens[name] = Token(case, LEFT.x - 20, self._lane_y(k))
+            self.tokens[name].loc = ("hold", k)
             self.holding[k].append(name)
         elif e["ev"] == "arrive":
             self.tokens[name] = Token(case, LEFT.x - 20, self._lane_y("emerg"))
+            self.tokens[name].loc = ("hold", "emerg")
             self.emerg_q.append(name)
             self.n_emerg += 1
         elif e["ev"] == "start":
@@ -176,35 +185,71 @@ class Animator:
     def _room_layout(self, n):
         cols = 2 if n == 4 else 3
         rows = math.ceil(n / cols)
-        gap, top, bottom = 14, CENTER.y + 44, CENTER.bottom - 74
+        gap, hall, top, bottom = 14, 36, CENTER.y + 44, CENTER.bottom - 74
         w = (CENTER.w - 28 - (cols - 1) * gap) / cols
-        h = min(196, (bottom - top - (rows - 1) * gap) / rows)
-        y0 = top + ((bottom - top) - (rows * h + (rows - 1) * gap)) / 2
+        if rows == 1:                                    # one row: the hallway runs below the rooms
+            h = min(196, bottom - top - hall)
+            y0 = top + ((bottom - top) - (h + hall)) / 2
+        else:                                            # two rows: the hallway runs between them
+            h = min(196, (bottom - top - hall) / 2)
+            y0 = top + ((bottom - top) - (2 * h + hall)) / 2
         rects = []
         for i in range(n):
             r, c = divmod(i, cols)
             in_row = min(cols, n - r * cols)
             x0 = CENTER.x + 14 + (CENTER.w - 28 - (in_row * w + (in_row - 1) * gap)) / 2
-            rects.append(pygame.Rect(int(x0 + c * (w + gap)), int(y0 + r * (h + gap)), int(w), int(h)))
+            rects.append(pygame.Rect(int(x0 + c * (w + gap)), int(y0 + r * (h + hall)), int(w), int(h)))
+        # y of the hallway and, for every OR, its door (x, y) on the wall facing the hallway
+        self.hall_y = rects[0].bottom + hall / 2
+        self.doors = [(r.x + 40, r.bottom if r.y < self.hall_y else r.y) for r in rects]
         return rects
 
+    def _recovery_y(self):
+        return CENTER.bottom - 30
+
+    def _cancel_y(self):
+        return min(self._lane_y("resume") + 104, LEFT.bottom - 26)
+
+    def _access(self, loc):
+        """Waypoints from the main corridor to a place (the place's own spot excluded)."""
+        if loc[0] == "hold":
+            return [(CORRIDOR_X, self._lane_y(loc[1]))]
+        if loc[0] == "room":
+            dx, dy = self.doors[loc[1]]
+            return [(CORRIDOR_X, self.hall_y), (dx, self.hall_y), (dx, dy)]
+        if loc[0] == "recovery":
+            return [(CORRIDOR_X, self._recovery_y())]
+        if loc[0] == "cancel":
+            return [(CORRIDOR_X, self._cancel_y())]
+        return None                                      # not connected to the corridor (cancelled)
+
+    def _place(self, name, loc, x, y):
+        """Set the target of a token; when its place changes, plan the walk via doors and corridors."""
+        tok = self.tokens[name]
+        if loc != tok.loc:
+            a = self._access(tok.loc) if tok.loc else None
+            b = self._access(loc)
+            tok.path = (list(reversed(a)) + b) if (a is not None and b is not None) else []
+            tok.loc = loc
+        tok.tx, tok.ty = x, y
+
     def update_targets(self):
+        qx = lambda i: LEFT.right - 30 - i * 33        # queue position i, 0 = head, next to the corridor
         for k, lst in enumerate(self.holding):
             for i, name in enumerate(lst):
-                self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 108 + i * 33, self._lane_y(k)
+                self._place(name, ("hold", k), qx(i), self._lane_y(k))
         for lane, lst in (("emerg", self.emerg_q), ("resume", self.resume_q)):
             for i, name in enumerate(lst):
-                self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 108 + i * 33, self._lane_y(lane)
-        cy = self._lane_y("resume") + 70
+                self._place(name, ("hold", lane), qx(i), self._lane_y(lane))
+        cy = self._cancel_y() - 34
         for i, name in enumerate(self.cancelled):
-            self.tokens[name].tx, self.tokens[name].ty = LEFT.x + 24 + i * 31, cy + 34
+            self._place(name, ("cancel",), LEFT.x + 24 + i * 31, self._cancel_y())
         for k, room in enumerate(self.rooms):
             if room["case"] and room["state"] != "turnover":
                 r = self.room_rects[k]
-                self.tokens[room["case"]].tx, self.tokens[room["case"]].ty = r.x + 40, r.y + 66
+                self._place(room["case"], ("room", k), r.x + 40, r.y + 66)
         for i, name in enumerate(self.recovery):
-            tok = self.tokens[name]
-            tok.tx, tok.ty = CENTER.x + 120 + (i % 14) * 33, CENTER.bottom - 30
+            self._place(name, ("recovery",), CENTER.x + 120 + (i % 14) * 33, self._recovery_y())
 
     # ---- frame update -----------------------------------------------------
     def step(self, dt):
@@ -215,11 +260,24 @@ class Animator:
             if target >= self.T + 15:
                 self.paused = True
         self.update_targets()
-        s = 1 - math.exp(-dt * 7)
+        v = WALK_PX + 45 * SPEEDS[self.speed_idx]
         for name, tok in list(self.tokens.items()):
-            tok.x, tok.y = lerp(tok.x, tok.tx, s), lerp(tok.y, tok.ty, s)
+            budget = v * dt
+            while budget > 0:
+                gx, gy = tok.path[0] if tok.path else (tok.tx, tok.ty)
+                d = math.hypot(gx - tok.x, gy - tok.y)
+                if d <= budget:
+                    tok.x, tok.y = gx, gy
+                    budget -= d
+                    if not tok.path:
+                        break
+                    tok.path.pop(0)
+                else:
+                    tok.x += (gx - tok.x) / d * budget
+                    tok.y += (gy - tok.y) / d * budget
+                    budget = 0
             if name in self.recovery:
-                if tok.exit_time is None and abs(tok.x - tok.tx) + abs(tok.y - tok.ty) < 3:
+                if tok.exit_time is None and not tok.path and abs(tok.x - tok.tx) + abs(tok.y - tok.ty) < 3:
                     tok.exit_time = self.real_time
                 if tok.exit_time is not None:
                     tok.alpha = max(0, 255 - int((self.real_time - tok.exit_time) * 140))
@@ -278,18 +336,26 @@ class Animator:
                   self.small, MUTED)
         self.text(surf, "Preempted electives waiting to resume", (LEFT.x + 14, self._lane_y("resume") - 34),
                   self.small, MUTED)
-        cy = self._lane_y("resume") + 70
+        cy = self._cancel_y() - 34
         self.text(surf, f"Cancelled (time overrun): {self.n_cancel}", (LEFT.x + 14, cy), self.font, EMERG)
 
     def draw_rooms(self, surf):
         self.panel(surf, CENTER, "Operating rooms")
         self.text(surf, "a case holds its OR during surgery and turnover (cleaning)", (CENTER.x + 150, CENTER.y + 13),
                   self.small, MUTED)
+        # hallway connecting the main corridor with the doors of the ORs
+        hall = pygame.Rect(CENTER.x, int(self.hall_y) - 11, max(r.right for r in self.room_rects) - CENTER.x, 22)
+        pygame.draw.rect(surf, FLOOR, hall)
+        self._center_dashes(surf, (hall.x + 6, hall.centery), (hall.right - 6, hall.centery))
         for k, r in enumerate(self.room_rects):
             room = self.rooms[k]
             st = room["state"]
             pygame.draw.rect(surf, ROOM_FILL[st], r, border_radius=10)
             pygame.draw.rect(surf, ROOM_EDGE[st], r, 2, border_radius=10)
+            dx, dy = self.doors[k]                      # door: an opening in the wall facing the hallway
+            pygame.draw.line(surf, ROOM_FILL[st], (dx - 13, dy), (dx + 13, dy), 4)
+            for sx_ in (dx - 14, dx + 14):
+                pygame.draw.line(surf, ROOM_EDGE[st], (sx_, dy - 4), (sx_, dy + 4), 3)
             self.text(surf, f"OR {k + 1}", (r.x + 12, r.y + 8), self.bold)
             badge = {"idle": "IDLE", "surgery": "SURGERY", "emergency": "EMERGENCY", "turnover": "TURNOVER"}[st]
             b = self.text(surf, badge, (r.right - 12, r.y + 10), self.tiny, (255, 255, 255), "topright")
@@ -343,7 +409,8 @@ class Animator:
                 if nxt:
                     self.text(surf, f"next: {nxt.name} at {clock(nxt.planned_start)}", (x_text, r.y + 70),
                               self.small, MUTED)
-        y = CENTER.bottom - 30
+        y = self._recovery_y()
+        pygame.draw.rect(surf, FLOOR, (CENTER.x, y - 11, CENTER.w - 12, 22))
         self.text(surf, "Recovery", (CENTER.x + 14, y), self.bold, GOOD, "midleft")
         pygame.draw.line(surf, BORDER, (CENTER.x + 12, CENTER.bottom - 58), (CENTER.right - 12, CENTER.bottom - 58))
 
@@ -488,11 +555,38 @@ class Animator:
                 pygame.draw.line(surf, col, (lerp(ax, bx, d / length), lerp(ay, by, d / length)),
                                  (lerp(ax, bx, e / length), lerp(ay, by, e / length)), 2)
 
+    def _center_dashes(self, surf, a, b):
+        (ax, ay), (bx, by) = a, b
+        length = max(1.0, math.hypot(bx - ax, by - ay))
+        for d in range(0, int(length), 14):
+            e = min(length, d + 7)
+            pygame.draw.line(surf, FLOOR_LINE, (lerp(ax, bx, d / length), lerp(ay, by, d / length)),
+                             (lerp(ax, bx, e / length), lerp(ay, by, e / length)), 2)
+
+    def draw_corridor(self, surf):
+        """Main corridor between the holding area and the ORs, with the side branches into both panels."""
+        col = pygame.Rect(CORRIDOR_X - 13, LEFT.y + 44, 26, LEFT.h - 44)
+        pygame.draw.rect(surf, FLOOR, col, border_radius=6)
+        self._center_dashes(surf, (CORRIDOR_X, col.y + 8), (CORRIDOR_X, col.bottom - 8))
+        # branch into the operating rooms panel (hallway) and into the recovery strip
+        for y in (self.hall_y, self._recovery_y()):
+            pygame.draw.rect(surf, FLOOR, (CORRIDOR_X, int(y) - 11, CENTER.x - CORRIDOR_X + 2, 22))
+        # branch into the holding area at every queue lane
+        for lane in [*range(self.cfg.n_ors), "emerg", "resume"]:
+            y = self._lane_y(lane)
+            pygame.draw.rect(surf, FLOOR, (LEFT.right - 10, y - 9, CORRIDOR_X - LEFT.right + 10, 18))
+        y = self._cancel_y()                             # cancelled patients' strip
+        pygame.draw.rect(surf, FLOOR, (LEFT.x + 8, y - 9, CORRIDOR_X - LEFT.x - 8, 18), border_radius=4)
+        img = self.tiny.render("CORRIDOR", True, FLOOR_LINE)
+        img = pygame.transform.rotate(img, 90)
+        surf.blit(img, img.get_rect(center=(CORRIDOR_X, (self._lane_y("resume") + self._recovery_y()) / 2)))
+
     def draw(self, surf):
         surf.fill(BG)
         self.draw_header(surf)
         self.draw_left(surf)
         self.draw_rooms(surf)
+        self.draw_corridor(surf)
         self.draw_stats(surf)
         self.draw_gantt(surf)
         for name, tok in self.tokens.items():
