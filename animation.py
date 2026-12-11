@@ -6,12 +6,16 @@ replayed with pygame: patients wait in the pre-op holding area, are operated in 
 emergencies arrive and (preempt policy) interrupt elective cases, ORs are cleaned (turnover).
 
 Usage:  python animation.py [--ors 4] [--buffer 15] [--policy preempt|next_gap] [--seed 66] [--compare]
+        python animation.py --speed 4 --record day.mp4          (video of the whole day, no window; also .gif)
 Keys :  SPACE pause | UP/DOWN speed | P policy | C policy comparison view | 3 4 5 number of ORs | B buffer 15/30
         N new day | R restart | ESC quit
 """
 import argparse
 import math
 import os
+import shutil
+import subprocess
+import sys
 from dataclasses import replace
 
 import numpy as np
@@ -817,6 +821,62 @@ class Compare:
             self.load(replace(cfg, n_ors=int(pygame.key.name(key))), self.seed, self.now)
 
 
+def find_ffmpeg():
+    """ffmpeg from imageio-ffmpeg if installed, otherwise the system one (sudo apt install ffmpeg)."""
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        exe = shutil.which("ffmpeg")
+        if exe is None:
+            sys.exit("ffmpeg not found: install it with  sudo apt install ffmpeg  (or pip install imageio-ffmpeg)")
+        return exe
+
+
+def record(view, screen, path, fps=30, start=0.0, end=None, width=None, hold=4.0):
+    """Render the replay frame by frame (no window needed) and encode it to .mp4 or .gif with ffmpeg.
+
+    The animation is stepped with a fixed time step of 1/fps real seconds, so the video plays at exactly the
+    selected speed (simulated minutes per second) and is the same every time it is recorded.
+    """
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in (".mp4", ".gif"):
+        sys.exit("--record needs a file name ending in .mp4 or .gif")
+    width = width or (W if ext == ".mp4" else 700)
+    scale = f"scale={width}:-2:flags=lanczos"
+    if ext == ".mp4":
+        out = ["-vf", scale, "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+               "-movflags", "+faststart"]
+    else:
+        out = ["-vf", f"{scale},split[a][b];[a]palettegen=max_colors=96:stats_mode=diff[p];"
+                      f"[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle", "-loop", "0"]
+    cmd = [find_ffmpeg(), "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{W}x{H}", "-r", str(fps), "-i", "-", *out, path]
+    enc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    to_bytes = getattr(pygame.image, "tobytes", None) or pygame.image.tostring
+
+    view.seek(start)
+    view.paused = False
+    end = min(end if end is not None else math.inf, view.T + 15)
+    frames, held = 0, 0
+    while True:
+        view.step(1.0 / fps)
+        view.draw(screen)
+        enc.stdin.write(to_bytes(screen, "RGB"))
+        frames += 1
+        if view.now >= end - 1e-9:
+            view.paused = True                     # keep the last picture (end-of-day summary) on screen
+            held += 1
+            if held >= hold * fps:
+                break
+        if frames % (fps * 5) == 0:
+            print(f"  {clock(view.now)}  ({frames / fps:.0f} s of video)", flush=True)
+    enc.stdin.close()
+    if enc.wait() != 0:
+        sys.exit("ffmpeg failed")
+    print(f"saved {path}: {frames / fps:.1f} s, {os.path.getsize(path) / 1e6:.1f} MB")
+
+
 def main():
     ap = argparse.ArgumentParser(description="2D animation of the OR scheduling SimPy model")
     ap.add_argument("--ors", type=int, default=4, choices=(3, 4, 5))
@@ -827,16 +887,28 @@ def main():
     ap.add_argument("--screenshot", help="render one frame at --at minutes to this PNG and exit")
     ap.add_argument("--at", type=float, default=330.0)
     ap.add_argument("--compare", action="store_true", help="start in the policy comparison view (key C)")
+    ap.add_argument("--record", metavar="FILE", help="record the replay to FILE (.mp4 or .gif) without a window")
+    ap.add_argument("--fps", type=int, default=30, help="frames per second of the recording")
+    ap.add_argument("--start", type=float, default=0.0, help="recording: first simulated minute (0 = 08:00)")
+    ap.add_argument("--end", type=float, default=None, help="recording: last simulated minute (default: end of day)")
+    ap.add_argument("--width", type=int, default=None, help="recording: video width in px (mp4 1400, gif 700)")
+    ap.add_argument("--hold", type=float, default=4.0, help="recording: seconds the last picture stays on screen")
     args = ap.parse_args()
 
     cfg = Config(n_ors=args.ors, buffer=args.buffer, policy=args.policy)
-    if args.screenshot:
+    if args.screenshot or args.record:
         os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     pygame.init()
     screen = pygame.display.set_mode((W, H))
     pygame.display.set_caption("OR Scheduling - SimPy animation")
     anim = Animator(cfg, args.seed, args.speed)
     view = Compare(cfg, args.seed, args.speed) if args.compare else anim
+
+    if args.record:
+        record(view, screen, args.record, args.fps, args.start, args.end, args.width, args.hold)
+        pygame.quit()
+        return
 
     if args.screenshot:
         view.seek(args.at)

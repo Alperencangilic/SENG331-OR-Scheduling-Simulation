@@ -12,6 +12,9 @@ turnover between cases, random emergencies (preempt vs. next-gap policy), cancel
 | `animation_screenshot.png` | Screenshot of the animation |
 | `animation_summary.png` | End-of-day summary card of the animation |
 | `animation_compare.png` | Policy comparison view of the animation (key `C`) |
+| `animation_demo.gif` | Short animated excerpt of the animation (10:00–15:00) |
+| `or_animation_day.mp4` | Video of the whole base-case day (x20) |
+| `or_animation_compare.mp4` | Video of the policy comparison view (x20) |
 
 ## Run
 
@@ -21,6 +24,7 @@ jupyter notebook OR_Scheduling_Simulation.ipynb      # Kernel > Restart & Run Al
 python animation.py                                  # base case: 4 ORs, 15-min buffer, preempt
 python animation.py --ors 3 --buffer 30 --policy next_gap --seed 7
 python animation.py --compare                        # preempt vs next_gap side by side, same day
+python animation.py --speed 4 --record or_animation_day.mp4   # record a video (.mp4 or .gif), needs ffmpeg
 ```
 
 On Python 3.14 there is no `pygame` wheel yet: install the compatible fork with `pip install pygame-ce`
