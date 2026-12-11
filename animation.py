@@ -5,8 +5,8 @@ The SimPy model in or_sim.py is run with trace=True; the recorded event trace is
 replayed with pygame: patients wait in the pre-op holding area, are operated in their OR,
 emergencies arrive and (preempt policy) interrupt elective cases, ORs are cleaned (turnover).
 
-Usage:  python animation.py [--ors 4] [--buffer 15] [--policy preempt|next_gap] [--seed 66]
-Keys :  SPACE pause | UP/DOWN speed | P policy | 3 4 5 number of ORs | B buffer 15/30
+Usage:  python animation.py [--ors 4] [--buffer 15] [--policy preempt|next_gap] [--seed 66] [--compare]
+Keys :  SPACE pause | UP/DOWN speed | P policy | C policy comparison view | 3 4 5 number of ORs | B buffer 15/30
         N new day | R restart | ESC quit
 """
 import argparse
@@ -258,7 +258,7 @@ class Animator:
         info = (f"{c.n_ors} ORs  |  buffer {c.buffer:g} min  |  policy: {c.policy}  |  seed {self.seed}  |  "
                 f"speed x{SPEEDS[self.speed_idx]} (sim-min/s){'  |  PAUSED' if self.paused else ''}")
         self.text(surf, info, (390, 10), self.font, (255, 255, 255))
-        self.text(surf, "SPACE pause   UP/DOWN speed   P policy   3/4/5 ORs   B buffer   N new day   R restart   ESC quit",
+        self.text(surf, "SPACE pause   UP/DOWN speed   P policy   C compare   3/4/5 ORs   B buffer   N new day   R restart   ESC quit",
                   (390, 34), self.small, (190, 205, 225))
         self.text(surf, clock(self.now), (W - 20, 30), self.big,
                   (255, 200, 120) if self.now > self.cfg.regular_end else (255, 255, 255), "midright")
@@ -404,12 +404,15 @@ class Animator:
             pygame.draw.rect(surf, col, (x, ch.y - 14, 10, 10))
             x = self.text(surf, label, (x + 13, ch.y - 16), self.small, MUTED).right + 9
 
-    def draw_gantt(self, surf):
-        self.panel(surf, GANTT, "Schedule: planned (dashed, upper half) vs actual (filled, lower half)")
-        self.draw_legend(surf, GANTT.right - 16, GANTT.y + 12)
+    def draw_gantt(self, surf, rect=None, title=None, legend=True):
+        """Planned vs actual schedule. rect/title let the comparison view draw it in another place."""
+        G = rect or GANTT
+        self.panel(surf, G, title or "Schedule: planned (dashed, upper half) vs actual (filled, lower half)")
+        if legend:
+            self.draw_legend(surf, G.right - 16, G.y + 12)
         n = self.cfg.n_ors
-        x0, x1 = GANTT.x + 64, GANTT.right - 16
-        top, bottom = GANTT.y + 40, GANTT.bottom - 26
+        x0, x1 = G.x + 64, G.right - 16
+        top, bottom = G.y + 40, G.bottom - 26
         rh = (bottom - top) / n
         sx = lambda t: x0 + (x1 - x0) * t / self.tmax
         for hh in range(0, int(self.tmax) + 1, 60):
@@ -418,7 +421,9 @@ class Animator:
         pygame.draw.line(surf, INK, (sx(self.cfg.regular_end), top - 6), (sx(self.cfg.regular_end), bottom), 2)
         for k in range(n):
             y = top + k * rh
-            self.text(surf, f"OR {k + 1}", (GANTT.x + 14, y + rh / 2), self.font, INK, "midleft")
+            self.text(surf, f"OR {k + 1}", (G.x + 14, y + rh / 2), self.font, INK, "midleft")
+            # current state of the OR as a small dot next to its label
+            pygame.draw.circle(surf, ROOM_EDGE[self.rooms[k]["state"]], (G.x + 56, int(y + rh / 2)), 5)
             pygame.draw.line(surf, (235, 238, 243), (x0, y + rh), (x1, y + rh))
         for c in self.model.electives:
             y = top + c.room * rh
@@ -443,6 +448,13 @@ class Animator:
                 k = c.segments[-1][0]
                 b = min(c.end + c.turnover, self.now)
                 pygame.draw.rect(surf, TURN, (sx(c.end), top + k * rh + rh * 0.5, max(1, sx(b) - sx(c.end)), rh * 0.42))
+            if c.kind == "emergency" and c.arrival <= self.now:
+                # waiting time of the emergency: a red tail on the arrival marker, from arrival until it starts
+                w_end = min(c.start, self.now)
+                if w_end - c.arrival > 1:
+                    pygame.draw.line(surf, EMERG, (sx(c.arrival), top - 7), (sx(w_end), top - 7), 3)
+                    if c.start <= self.now:
+                        pygame.draw.line(surf, EMERG, (sx(c.start), top - 11), (sx(c.start), top - 3), 2)
             if c.kind == "emergency" and c.arrival <= self.now:
                 pygame.draw.polygon(surf, EMERG, [(sx(c.arrival), top - 2), (sx(c.arrival) - 5, top - 11),
                                                   (sx(c.arrival) + 5, top - 11)])
@@ -590,6 +602,127 @@ class Animator:
             self.load(replace(cfg, n_ors=int(pygame.key.name(key))), self.seed, self.now)
 
 
+class Compare:
+    """Comparison view (key C): the same day replayed under both emergency policies, one above the other.
+
+    Both halves use the same patients (same seed, common random numbers) and the same clock, so every
+    difference on the screen is caused by the policy only.
+    """
+    TITLES = {"preempt": "preempt: an emergency interrupts the elective that started last",
+              "next_gap": "next_gap: an emergency waits for the next OR that becomes free"}
+    LOWER_IS_BETTER = ("Cancelled electives", "Finished after 18:00", "Preemptions",
+                       "Avg elective start delay", "Avg emergency wait", "Overtime (all ORs)")
+
+    def __init__(self, cfg, seed, speed_idx=3, start_at=0.0):
+        self.speed_idx = speed_idx
+        self.paused = False
+        self.load(cfg, seed, start_at)
+
+    def load(self, cfg, seed, start_at=0.0):
+        self.cfg, self.seed = cfg, seed
+        self.views = [Animator(replace(cfg, policy=p), seed, self.speed_idx) for p in ("preempt", "next_gap")]
+        self.T = max(v.T for v in self.views)
+        tmax = max(v.tmax for v in self.views)
+        for v in self.views:
+            v.tmax = tmax                      # same time axis in both halves
+        self.ui = self.views[0]                # fonts and text helpers
+        self.seek(start_at)
+
+    def seek(self, t):
+        self.now = min(t, self.T + 15)
+        for v in self.views:
+            v.reset_state()
+            v.advance_to(self.now)
+
+    def step(self, dt):
+        if not self.paused:
+            self.now = min(self.now + dt * SPEEDS[self.speed_idx], self.T + 15)
+            for v in self.views:
+                v.advance_to(self.now)
+            if self.now >= self.T + 15:
+                self.paused = True
+
+    def stats(self, v):
+        R = v.cfg.regular_end
+        t_reg = min(self.now, R)
+        busy = sum(m.integral(0, t_reg, lambda x: (x > 0).astype(float)) for m in v.model.room_mon)
+        mean = lambda d: float(np.mean(d)) if d else math.nan
+        over = sum(m.integral(R, max(R, self.now), lambda x: (x > 0).astype(float)) for m in v.model.room_mon)
+        return [("Surgeries completed", v.done, "{:.0f}"),
+                ("Cancelled electives", v.n_cancel, "{:.0f}"),
+                ("Finished after 18:00", v.n_late, "{:.0f}"),
+                ("Preemptions", v.n_preempt, "{:.0f}"),
+                ("Avg elective start delay", mean(v.d_el), "{:.1f} min"),
+                ("Avg emergency wait", mean(v.d_em), "{:.1f} min"),
+                ("Overtime (all ORs)", over, "{:.0f} min"),
+                ("OR utilisation 08:00-18:00", busy / (v.cfg.n_ors * t_reg) if t_reg > 0 else 0.0, "{:.1%}")]
+
+    def draw(self, surf):
+        ui, c = self.ui, self.cfg
+        surf.fill(BG)
+        pygame.draw.rect(surf, (27, 50, 79), (0, 0, W, 60))
+        ui.text(surf, "Policy comparison - same day, same patients", (18, 8), ui.bold, (255, 255, 255))
+        ui.text(surf, "SimPy discrete-event simulation - event replay", (18, 32), ui.small, (190, 205, 225))
+        info = (f"{c.n_ors} ORs  |  buffer {c.buffer:g} min  |  seed {self.seed}  |  "
+                f"speed x{SPEEDS[self.speed_idx]} (sim-min/s){'  |  PAUSED' if self.paused else ''}")
+        ui.text(surf, info, (430, 10), ui.font, (255, 255, 255))
+        ui.text(surf, "SPACE pause   UP/DOWN speed   3/4/5 ORs   B buffer   N new day   R restart   C back   ESC quit",
+                (430, 34), ui.small, (190, 205, 225))
+        ui.text(surf, clock(self.now), (W - 20, 30), ui.big,
+                (255, 200, 120) if self.now > c.regular_end else (255, 255, 255), "midright")
+
+        all_stats = [self.stats(v) for v in self.views]
+        h = (H - 72 - 12 - 12) // 2
+        for i, v in enumerate(self.views):
+            y = 72 + i * (h + 12)
+            S = pygame.Rect(16, y, 300, h)
+            ui.panel(surf, S, v.cfg.policy)
+            pygame.draw.rect(surf, EMERG if v.cfg.policy == "preempt" else (230, 126, 34),
+                             (S.x + 1, S.y + 12, 4, 20), border_radius=2)
+            ui.text(surf, "so far" if self.now < v.T else f"day ended {clock(v.T)}", (S.right - 14, S.y + 13),
+                    ui.small, MUTED, "topright")
+            yy = S.y + 46
+            for j, (label, val, fmt) in enumerate(all_stats[i]):
+                other = all_stats[1 - i][j][1]
+                better = (label in self.LOWER_IS_BETTER and val == val and other == other and val < other - 1e-9)
+                ui.text(surf, label, (S.x + 14, yy), ui.font, MUTED)
+                txt = "-" if val != val else fmt.format(val)
+                r = ui.text(surf, txt, (S.right - 14, yy), ui.bold, GOOD if better else INK, "topright")
+                if better:
+                    pygame.draw.circle(surf, GOOD, (r.x - 9, r.centery), 4)
+                yy += 26
+            ui.text(surf, "green = better of the two policies", (S.x + 14, S.bottom - 24), ui.small, MUTED)
+            v.draw_gantt(surf, pygame.Rect(S.right + 12, y, W - 16 - S.right - 12, h), self.TITLES[v.cfg.policy],
+                         legend=(i == 0))
+        if self.paused and self.now >= self.T:
+            msg = "Both days finished  -  R or SPACE replay   N new day   C back to the normal view"
+            img = ui.small.render(msg, True, (255, 255, 255))
+            box = img.get_rect(center=(W // 2, 72 + h + 6)).inflate(24, 10)
+            pygame.draw.rect(surf, (27, 50, 79), box, border_radius=8)
+            surf.blit(img, img.get_rect(center=box.center))
+
+    def handle_key(self, key):
+        cfg = self.cfg
+        if key == pygame.K_SPACE:
+            self.paused = not self.paused
+            if not self.paused and self.now >= self.T + 15:
+                self.seek(0.0)
+        elif key == pygame.K_UP:
+            self.speed_idx = min(self.speed_idx + 1, len(SPEEDS) - 1)
+        elif key == pygame.K_DOWN:
+            self.speed_idx = max(self.speed_idx - 1, 0)
+        elif key == pygame.K_r:
+            self.seek(0.0)
+            self.paused = False
+        elif key == pygame.K_n:
+            self.load(cfg, int(np.random.default_rng().integers(0, 10_000)))
+            self.paused = False
+        elif key == pygame.K_b:
+            self.load(replace(cfg, buffer=30.0 if cfg.buffer == 15.0 else 15.0), self.seed, self.now)
+        elif key in (pygame.K_3, pygame.K_4, pygame.K_5):
+            self.load(replace(cfg, n_ors=int(pygame.key.name(key))), self.seed, self.now)
+
+
 def main():
     ap = argparse.ArgumentParser(description="2D animation of the OR scheduling SimPy model")
     ap.add_argument("--ors", type=int, default=4, choices=(3, 4, 5))
@@ -599,6 +732,7 @@ def main():
     ap.add_argument("--speed", type=int, default=3, help="index into SPEEDS %s" % SPEEDS)
     ap.add_argument("--screenshot", help="render one frame at --at minutes to this PNG and exit")
     ap.add_argument("--at", type=float, default=330.0)
+    ap.add_argument("--compare", action="store_true", help="start in the policy comparison view (key C)")
     args = ap.parse_args()
 
     cfg = Config(n_ors=args.ors, buffer=args.buffer, policy=args.policy)
@@ -608,12 +742,13 @@ def main():
     screen = pygame.display.set_mode((W, H))
     pygame.display.set_caption("OR Scheduling - SimPy animation")
     anim = Animator(cfg, args.seed, args.speed)
+    view = Compare(cfg, args.seed, args.speed) if args.compare else anim
 
     if args.screenshot:
-        anim.seek(args.at)
-        anim.paused = True
-        anim.step(0.0)
-        anim.draw(screen)
+        view.seek(args.at)
+        view.paused = True
+        view.step(0.0)
+        view.draw(screen)
         pygame.image.save(screen, args.screenshot)
         pygame.quit()
         return
@@ -625,10 +760,18 @@ def main():
         for event in pygame.event.get():
             if event.type == pygame.QUIT or (event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE):
                 running = False
+            elif event.type == pygame.KEYDOWN and event.key == pygame.K_c:
+                if view is anim:          # normal -> comparison, same day, same clock time
+                    view = Compare(anim.cfg, anim.seed, anim.speed_idx, anim.now)
+                else:                     # comparison -> normal, keep the factors chosen there
+                    anim.speed_idx = view.speed_idx
+                    anim.load(replace(view.cfg, policy=anim.cfg.policy), view.seed, view.now)
+                    anim.paused = view.paused
+                    view = anim
             elif event.type == pygame.KEYDOWN:
-                anim.handle_key(event.key)
-        anim.step(dt)
-        anim.draw(screen)
+                view.handle_key(event.key)
+        view.step(dt)
+        view.draw(screen)
         pygame.display.flip()
     pygame.quit()
 

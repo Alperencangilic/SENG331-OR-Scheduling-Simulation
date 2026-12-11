@@ -11,6 +11,7 @@ turnover between cases, random emergencies (preempt vs. next-gap policy), cancel
 | `animation.py` | 2D pygame animation of the simulation (bonus) |
 | `animation_screenshot.png` | Screenshot of the animation |
 | `animation_summary.png` | End-of-day summary card of the animation |
+| `animation_compare.png` | Policy comparison view of the animation (key `C`) |
 
 ## Run
 
@@ -19,8 +20,12 @@ pip install -r requirements.txt
 jupyter notebook OR_Scheduling_Simulation.ipynb      # Kernel > Restart & Run All (about 30 s)
 python animation.py                                  # base case: 4 ORs, 15-min buffer, preempt
 python animation.py --ors 3 --buffer 30 --policy next_gap --seed 7
+python animation.py --compare                        # preempt vs next_gap side by side, same day
 ```
 
-Animation keys: `SPACE` pause, `UP`/`DOWN` speed, `P` policy, `3` `4` `5` number of ORs, `B` buffer 15/30,
+On Python 3.14 there is no `pygame` wheel yet: install the compatible fork with `pip install pygame-ce`
+(the code is unchanged, it is still imported as `pygame`).
+
+Animation keys: `SPACE` pause, `UP`/`DOWN` speed, `P` policy, `C` policy comparison view, `3` `4` `5` number of ORs, `B` buffer 15/30,
 `N` new day, `R` restart, `ESC` quit. Changing a factor keeps the same day and the same clock time, so the two
 alternatives can be compared directly.
