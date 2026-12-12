@@ -1,4 +1,6 @@
 # event graph drawing -> event_graph.png
+# Schruben olay grafiği: düğüm = olay, ok = olaylar arası zaman gecikmesi ve/veya koşul.
+# Bu dosya sadece çizim yapar; simülasyon or_sim.py içinde.
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, FancyArrowPatch
 
@@ -21,9 +23,10 @@ NODES = {
     "eturn":   (18.2, 5.5, "End\nTurnover", "S_k = idle"),
     "resume":  (13.6, 10.4, "Resume\nElective", "R_k -= 1\nS_k = surgery"),
 }
-EMERGENCY_NODES = ("earr", "eqstart", "preempt")
+EMERGENCY_NODES = ("earr", "eqstart", "preempt")     # acil olayları pembe çizilir
 
 # from, to, delay, condition, curve, dashed, label pos, label offset
+# Kesikli ok (cancelling edge): acil gelince kesilen elektifin planlı EndSurgery olayı iptal edilir.
 EDGES = [
     ("run", "eready", "a_i (planned start)", "", 0.0, False, 0.5, (-1.1, 0.3)),
     ("run", "earr", "t_A ~ Exp(180)", "", 0.0, False, 0.5, (-0.9, -0.3)),
@@ -51,6 +54,7 @@ COND = "#8b1e1e"           # condition color
 
 def _point_on_arc(p0, p1, rad, s):
     # label position on curved edge
+    # eğri ok ikinci dereceden Bezier eğrisi; s = 0 başlangıç, s = 1 bitiş noktası
     x0, y0 = p0
     x1, y1 = p1
     cx = (x0 + x1) / 2 + rad * (y1 - y0)
@@ -80,6 +84,7 @@ def draw(path="event_graph.png", dpi=160):
                 zorder=4, linespacing=1.05)
 
     # self loops
+    # kendine dönen oklar: bir sonraki acilin gelişi ve kuyruktaki bir sonraki elektifin de iptali
     loops = [("earr", "t_A ~ Exp(180)", "(t + t_A < 18:00)"),
              ("cancel", "", "(Q_k > 0 & not F_k)")]
     for key, delay, cond in loops:
