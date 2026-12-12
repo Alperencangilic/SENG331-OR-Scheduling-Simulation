@@ -35,6 +35,11 @@ ROOM_FILL = {"idle": (234, 247, 237), "surgery": (224, 236, 250), "emergency": (
              "turnover": (255, 244, 214)}
 ROOM_EDGE = {"idle": (150, 200, 160), "surgery": (46, 134, 193), "emergency": EMERG, "turnover": TURN}
 
+SKIN = (241, 200, 165)
+SCRUBS = (56, 150, 130)          # surgeons
+STAFF = (70, 86, 104)            # cleaner overall
+STEEL = (150, 160, 172)
+
 LEFT = pygame.Rect(16, 72, 316, 500)
 CENTER = pygame.Rect(376, 72, 626, 500)
 CORRIDOR_X = (LEFT.right + CENTER.x) // 2          # main corridor
@@ -42,10 +47,60 @@ WALK_PX = 450                                      # walk speed px/s
 RIGHT = pygame.Rect(1018, 72, 366, 500)
 GANTT = pygame.Rect(16, 584, W - 32, 262)
 TOKEN_R = 14
+SLOT = 58                        # stretcher spacing
 
 
 def lerp(a, b, s):
     return a + (b - a) * s
+
+
+def shade(col, f):
+    # darker (f < 1) / lighter (f > 1)
+    out = []
+    for v in col:
+        if f < 1:
+            out.append(int(v * f))
+        else:
+            out.append(int(v + (255 - v) * (f - 1)))
+    return tuple(out)
+
+
+def scene_width(r):
+    # OR picture area
+    if r.w < 250:
+        return 88
+    return 130
+
+
+def move_along(obj, budget):
+    # walk path, then to (tx, ty)
+    while budget > 0:
+        if obj.path:
+            gx, gy = obj.path[0]
+        else:
+            gx, gy = obj.tx, obj.ty
+        d = math.hypot(gx - obj.x, gy - obj.y)
+        if d <= budget:
+            obj.x, obj.y = gx, gy
+            budget -= d
+            if not obj.path:
+                break
+            obj.path.pop(0)
+        else:
+            obj.x += (gx - obj.x) / d * budget
+            obj.y += (gy - obj.y) / d * budget
+            budget = 0
+
+
+class Cleaner:
+    # turnover staff
+    def __init__(self, x, y):
+        self.x, self.y = x, y
+        self.tx, self.ty = x, y
+        self.path = []
+        self.leaving = False
+        self.moving = False
+        self.alpha = 0
 
 
 class Token:
@@ -57,6 +112,7 @@ class Token:
         self.exit_time = None      # reached recovery
         self.loc = None            # ("hold", k), ("room", k) ...
         self.path = []             # waypoints
+        self.vertical = False      # stretcher direction
         if case.kind == "emergency":
             self.color = EMERG
         else:
@@ -75,6 +131,7 @@ class Animator:
         self.speed_idx = speed_idx
         self.paused = False
         self.real_time = 0.0
+        self.sprites = {}
         self.load(cfg, seed, 0.0)
 
     # ---- replay state ----
@@ -128,6 +185,7 @@ class Animator:
         self.n_late = 0
         self.d_el = []
         self.d_em = []
+        self.cleaners = {}         # room -> Cleaner
 
     def seek(self, t):
         self.reset_state()
@@ -136,6 +194,11 @@ class Animator:
         for tok in self.tokens.values():
             tok.x, tok.y = tok.tx, tok.ty
             tok.path = []
+            tok.vertical = False
+        for cl in self.cleaners.values():
+            cl.x, cl.y = cl.tx, cl.ty
+            cl.path = []
+            cl.alpha = 255
         for name in list(self.recovery):
             self.tokens.pop(name, None)
         self.recovery.clear()
@@ -225,14 +288,22 @@ class Animator:
             in_row = min(cols, n - r * cols)
             x0 = CENTER.x + 14 + (CENTER.w - 28 - (in_row * w + (in_row - 1) * gap)) / 2
             rects.append(pygame.Rect(int(x0 + c * (w + gap)), int(y0 + r * (h + hall)), int(w), int(h)))
+        # table per OR
+        self.tables = []
+        for r in rects:
+            tcx = r.x + 12 + scene_width(r) // 2
+            tcy = r.y + 46 + (r.h - 46 - 50) // 2
+            self.tables.append((tcx, tcy))
         # hallway y, door per OR
         self.hall_y = rects[0].bottom + hall / 2
         self.doors = []
-        for r in rects:
+        for i in range(len(rects)):
+            r = rects[i]
+            tcx = self.tables[i][0]
             if r.y < self.hall_y:
-                self.doors.append((r.x + 40, r.bottom))
+                self.doors.append((tcx, r.bottom))
             else:
-                self.doors.append((r.x + 40, r.y))
+                self.doors.append((tcx, r.y))
         return rects
 
     def _recovery_y(self):
@@ -271,7 +342,7 @@ class Animator:
 
     def queue_x(self, i):
         # head next to corridor
-        return LEFT.right - 30 - i * 33
+        return LEFT.right - 42 - i * SLOT
 
     def update_targets(self):
         for k, lst in enumerate(self.holding):
@@ -281,13 +352,28 @@ class Animator:
             for i, name in enumerate(lst):
                 self._place(name, ("hold", lane), self.queue_x(i), self._lane_y(lane))
         for i, name in enumerate(self.cancelled):
-            self._place(name, ("cancel",), LEFT.x + 24 + i * 31, self._cancel_y())
+            self._place(name, ("cancel",), LEFT.x + 38 + i * SLOT, self._cancel_y())
         for k, room in enumerate(self.rooms):
             if room["case"] and room["state"] != "turnover":
-                r = self.room_rects[k]
-                self._place(room["case"], ("room", k), r.x + 40, r.y + 66)
+                tcx, tcy = self.tables[k]
+                self._place(room["case"], ("room", k), tcx, tcy)       # on the table
         for i, name in enumerate(self.recovery):
-            self._place(name, ("recovery",), CENTER.x + 120 + (i % 14) * 33, self._recovery_y())
+            self._place(name, ("recovery",), CENTER.x + 136 + (i % 8) * SLOT, self._recovery_y())
+        # cleaner comes for turnover, leaves after
+        for k in range(len(self.rooms)):
+            st = self.rooms[k]["state"]
+            cl = self.cleaners.get(k)
+            if st == "turnover":
+                if cl is None or cl.leaving:
+                    cl = Cleaner(CORRIDOR_X, LEFT.bottom - 10)
+                    cl.path = self._access(("room", k))
+                    tcx, tcy = self.tables[k]
+                    cl.tx, cl.ty = tcx + 44, tcy + 12
+                    self.cleaners[k] = cl
+            elif cl is not None and not cl.leaving:
+                cl.leaving = True
+                cl.path = list(reversed(self._access(("room", k))))
+                cl.tx, cl.ty = CORRIDOR_X, LEFT.bottom - 10
 
     # ---- frame update ----
     def step(self, dt):
@@ -301,23 +387,13 @@ class Animator:
         v = WALK_PX + 45 * SPEEDS[self.speed_idx]
         for name, tok in list(self.tokens.items()):
             # walk along path
-            budget = v * dt
-            while budget > 0:
-                if tok.path:
-                    gx, gy = tok.path[0]
-                else:
-                    gx, gy = tok.tx, tok.ty
-                d = math.hypot(gx - tok.x, gy - tok.y)
-                if d <= budget:
-                    tok.x, tok.y = gx, gy
-                    budget -= d
-                    if not tok.path:
-                        break
-                    tok.path.pop(0)
-                else:
-                    tok.x += (gx - tok.x) / d * budget
-                    tok.y += (gy - tok.y) / d * budget
-                    budget = 0
+            x0, y0 = tok.x, tok.y
+            move_along(tok, v * dt)
+            dx, dy = tok.x - x0, tok.y - y0
+            if abs(dx) + abs(dy) > 0.01:
+                tok.vertical = abs(dy) > abs(dx)
+            if not tok.path and abs(tok.x - tok.tx) + abs(tok.y - tok.ty) < 0.5:
+                tok.vertical = False       # parked: horizontal
             # fade out in recovery
             if name in self.recovery:
                 if tok.exit_time is None and not tok.path and abs(tok.x - tok.tx) + abs(tok.y - tok.ty) < 3:
@@ -327,6 +403,19 @@ class Animator:
                     if tok.alpha == 0:
                         self.recovery.remove(name)
                         del self.tokens[name]
+        # cleaners walk
+        for k in list(self.cleaners):
+            cl = self.cleaners[k]
+            x0, y0 = cl.x, cl.y
+            move_along(cl, 0.8 * v * dt)
+            cl.moving = abs(cl.x - x0) + abs(cl.y - y0) > 0.01
+            arrived = not cl.path and abs(cl.x - cl.tx) + abs(cl.y - cl.ty) < 0.5
+            if cl.leaving and arrived:
+                cl.alpha = max(0, cl.alpha - int(dt * 600))      # fade at corridor end
+                if cl.alpha == 0:
+                    del self.cleaners[k]
+            else:
+                cl.alpha = min(255, cl.alpha + int(dt * 600))
 
     # ---- drawing ----
     def text(self, surf, s, pos, font=None, color=INK, anchor="topleft"):
@@ -343,17 +432,113 @@ class Animator:
         pygame.draw.rect(surf, BORDER, rect, 1, border_radius=10)
         self.text(surf, title, (rect.x + 14, rect.y + 10), self.bold)
 
+    def stretcher(self, color, vertical):
+        # patient on stretcher (cached)
+        key = (color, vertical)
+        if key in self.sprites:
+            return self.sprites[key]
+        s = pygame.Surface((54, 26), pygame.SRCALPHA)
+        for wx in (7, 47):                       # wheels
+            for wy in (2, 24):
+                pygame.draw.circle(s, (70, 80, 92), (wx, wy), 2)
+        pygame.draw.rect(s, STEEL, (1, 3, 52, 20), border_radius=5)          # frame
+        pygame.draw.rect(s, (250, 251, 253), (3, 5, 48, 16), border_radius=4)  # mattress
+        pygame.draw.rect(s, (222, 228, 236), (4, 6, 12, 14), border_radius=4)  # pillow
+        pygame.draw.circle(s, (96, 70, 52), (9, 13), 5)                        # hair
+        pygame.draw.circle(s, SKIN, (11, 13), 4)                               # face
+        pygame.draw.rect(s, color, (18, 5, 33, 16), border_radius=4)           # blanket
+        pygame.draw.rect(s, (244, 246, 250), (18, 5, 5, 16), border_radius=2)  # sheet fold
+        pygame.draw.line(s, shade(color, 0.8), (24, 13), (49, 13), 1)          # body line
+        if vertical:
+            s = pygame.transform.rotate(s, 90)
+        self.sprites[key] = s
+        return s
+
     def draw_token(self, surf, tok, label=True):
-        r = TOKEN_R
-        s = pygame.Surface((2 * r + 4, 2 * r + 4), pygame.SRCALPHA)
-        cr, cg, cb = tok.color
-        pygame.draw.circle(s, (cr, cg, cb, tok.alpha), (r + 2, r + 2), r)
-        pygame.draw.circle(s, (255, 255, 255, tok.alpha), (r + 2, r + 2), r, 2)
+        img = self.stretcher(tok.color, tok.vertical).copy()
+        img.set_alpha(tok.alpha)
+        surf.blit(img, img.get_rect(center=(int(tok.x), int(tok.y))))
         if label:
-            img = self.tiny.render(tok.case.name, True, (255, 255, 255))
-            img.set_alpha(tok.alpha)
-            s.blit(img, img.get_rect(center=(r + 2, r + 2)))
-        surf.blit(s, (tok.x - r - 2, tok.y - r - 2))
+            # name on blanket
+            if tok.vertical:
+                pos = (tok.x, tok.y - 9)
+            else:
+                pos = (tok.x + 9, tok.y)
+            txt = self.tiny.render(tok.case.name, True, (255, 255, 255))
+            txt.set_alpha(tok.alpha)
+            surf.blit(txt, txt.get_rect(center=(int(pos[0]), int(pos[1]))))
+
+    def draw_person(self, surf, x, y, body, cap=None, mask=False, alpha=255, mop=0.0):
+        # standing figure, feet at (x, y)
+        s = pygame.Surface((40, 34), pygame.SRCALPHA)
+        cx, fy = 16, 32
+        pygame.draw.ellipse(s, (0, 0, 0, 40), (cx - 7, fy - 3, 14, 5))               # shadow
+        pygame.draw.rect(s, body, (cx - 6, fy - 15, 12, 14), border_radius=5)       # body
+        pygame.draw.circle(s, SKIN, (cx, fy - 19), 5)                                # head
+        if cap:
+            pygame.draw.rect(s, cap, (cx - 5, fy - 25, 10, 5), border_radius=3)
+        if mask:
+            pygame.draw.rect(s, (214, 236, 232), (cx - 4, fy - 18, 8, 4), border_radius=2)
+        if mop != 0.0 or body == STAFF:
+            pygame.draw.rect(s, TURN, (cx - 6, fy - 14, 12, 6), border_radius=2)    # vest
+            hx = cx + 14 + mop
+            pygame.draw.line(s, (140, 110, 80), (cx + 5, fy - 10), (hx, fy - 1), 2)  # mop stick
+            pygame.draw.ellipse(s, (120, 150, 190), (hx - 5, fy - 3, 10, 4))      # mop head
+        s.set_alpha(alpha)
+        surf.blit(s, (int(x) - cx, int(y) - fy))
+
+    def draw_tiles(self, surf, rect, base, step=14):
+        # tiled floor
+        pygame.draw.rect(surf, shade(base, 0.985), rect, border_radius=6)
+        line = shade(base, 0.94)
+        for x in range(rect.x + step, rect.right, step):
+            pygame.draw.line(surf, line, (x, rect.y + 2), (x, rect.bottom - 3))
+        for y in range(rect.y + step, rect.bottom, step):
+            pygame.draw.line(surf, line, (rect.x + 2, y), (rect.right - 3, y))
+
+    def draw_or_scene(self, surf, k, r, st):
+        # tiles, lamp, table, monitor, trolley, surgeons
+        tcx, tcy = self.tables[k]
+        sw = scene_width(r)
+        scene = pygame.Rect(r.x + 12, r.y + 46, sw, r.h - 46 - 50)
+        self.draw_tiles(surf, scene, ROOM_FILL[st])
+        active = st in ("surgery", "emergency")
+        # lamp light on the table
+        if active:
+            glow = pygame.Surface((96, 66), pygame.SRCALPHA)
+            pygame.draw.ellipse(glow, (255, 238, 160, 70), (0, 0, 96, 66))
+            pygame.draw.ellipse(glow, (255, 246, 200, 110), (18, 13, 60, 40))
+            surf.blit(glow, (tcx - 48, tcy - 33))
+        # table
+        pygame.draw.rect(surf, (112, 122, 134), (tcx - 33, tcy - 14, 66, 28), border_radius=6)
+        pygame.draw.rect(surf, (204, 211, 220), (tcx - 31, tcy - 12, 62, 24), border_radius=5)
+        # anesthesia monitor
+        m = pygame.Rect(scene.x + 4, scene.y + 4, 24, 17)
+        pygame.draw.rect(surf, (64, 74, 86), m, border_radius=3)
+        screen = m.inflate(-6, -6)
+        pygame.draw.rect(surf, (18, 28, 34), screen)
+        if active:
+            pts = []
+            for i in range(screen.w):
+                ph = (i + int(self.real_time * 40)) % 12
+                if ph == 5:
+                    yy = screen.y + 1
+                elif ph == 6:
+                    yy = screen.bottom - 2
+                else:
+                    yy = screen.centery
+                pts.append((screen.x + i, yy))
+            pygame.draw.lines(surf, (80, 230, 140), False, pts, 1)
+        # instrument trolley
+        tr = pygame.Rect(scene.right - 26, scene.bottom - 17, 22, 13)
+        pygame.draw.rect(surf, STEEL, tr, border_radius=3)
+        for i in range(3):
+            pygame.draw.line(surf, (235, 238, 242), (tr.x + 4 + i * 6, tr.y + 3), (tr.x + 6 + i * 6, tr.bottom - 3), 2)
+        # surgeons
+        if active:
+            side = max(sw // 2 - 8, 42)
+            self.draw_person(surf, tcx - side, tcy + 12, SCRUBS, cap=shade(SCRUBS, 0.75), mask=True)
+            self.draw_person(surf, tcx + side, tcy + 12, SCRUBS, cap=shade(SCRUBS, 0.75), mask=True)
 
     def draw_header(self, surf):
         pygame.draw.rect(surf, (27, 50, 79), (0, 0, W, 60))
@@ -381,10 +566,19 @@ class Animator:
             lanes.append((k, f"OR {k + 1}", TYPE_COL[1]))
         lanes.append(("emerg", "EMERG.", EMERG))
         lanes.append(("resume", "Resume", RESUME))
+        # ward floor
+        self.draw_tiles(surf, pygame.Rect(LEFT.x + 6, LEFT.y + 50, LEFT.w - 12, LEFT.h - 56), (250, 251, 253), 16)
         for lane, label, col in lanes:
             y = self._lane_y(lane)
-            pygame.draw.rect(surf, (246, 248, 251), (LEFT.x + 10, y - 19, LEFT.w - 20, 38), border_radius=8)
+            pygame.draw.rect(surf, (255, 255, 255), (LEFT.x + 10, y - 19, LEFT.w - 20, 38), border_radius=8)
+            pygame.draw.rect(surf, BORDER, (LEFT.x + 10, y - 19, LEFT.w - 20, 38), 1, border_radius=8)
             pygame.draw.rect(surf, col, (LEFT.x + 10, y - 19, 5, 38), border_radius=3)
+            # bed bays
+            for i in range(4):
+                bay = pygame.Rect(0, 0, SLOT - 2, 32)
+                bay.center = (self.queue_x(i), y)
+                if bay.x > LEFT.x + 100:
+                    self._dashed_rect(surf, (214, 221, 230), bay)
             if lane in ("emerg", "resume"):
                 self.text(surf, label, (LEFT.x + 22, y), self.bold, col, "midleft")
             else:
@@ -428,11 +622,11 @@ class Animator:
             pygame.draw.rect(surf, (255, 255, 255), ub, border_radius=3)
             pygame.draw.rect(surf, (27, 79, 114), (ub.x, ub.y, max(1, int(ub.w * u)), ub.h), border_radius=3)
             self.text(surf, f"busy {u:.0%}", (ub.x - 6, ub.centery), self.small, MUTED, "midright")
-            # operating table
-            pygame.draw.rect(surf, (200, 208, 218), (r.x + 18, r.y + 52, 44, 28), border_radius=5)
+            self.draw_or_scene(surf, k, r, st)
             bar = pygame.Rect(r.x + 12, r.bottom - 30, r.w - 24, 12)
             pygame.draw.rect(surf, (225, 230, 236), bar, border_radius=6)
-            x_text = r.x + 74
+            x_text = r.x + 12 + scene_width(r) + 10
+            narrow = r.w < 250
             if st in ("surgery", "emergency"):
                 case = self.cases[room["case"]]
                 done = self.elapsed.get(case.name, 0.0) + self.now - room["t0"]
@@ -441,11 +635,22 @@ class Animator:
                     tname = "emergency"
                 else:
                     tname = TYPE_NAMES[case.stype]
-                self.text(surf, f"{case.name}  ({tname})", (x_text, r.y + 44), self.font)
-                self.text(surf, f"started {clock(case.start)}", (x_text, r.y + 64), self.small, MUTED)
-                self.text(surf, f"planned {case.planned_dur:.0f} min", (x_text, r.y + 80), self.small, MUTED)
+                if narrow:
+                    self.text(surf, case.name, (x_text, r.y + 48), self.font)
+                    self.text(surf, tname, (x_text, r.y + 66), self.small, MUTED)
+                    y_info = r.y + 82
+                else:
+                    self.text(surf, f"{case.name}  ({tname})", (x_text, r.y + 48), self.font)
+                    y_info = r.y + 68
+                if narrow:
+                    words = ("start", "plan", "preempt")
+                else:
+                    words = ("started", "planned", "preempted")
+                self.text(surf, f"{words[0]} {clock(case.start)}", (x_text, y_info), self.small, MUTED)
+                self.text(surf, f"{words[1]} {case.planned_dur:.0f} min", (x_text, y_info + 16), self.small, MUTED)
                 if case.name in self.preempted:
-                    self.text(surf, f"preempted {self.preempted[case.name]}x", (x_text, r.y + 96), self.small, RESUME)
+                    self.text(surf, f"{words[2]} {self.preempted[case.name]}x", (x_text, y_info + 32),
+                              self.small, RESUME)
                 # progress bar
                 if frac > 1:
                     col = EMERG
@@ -470,7 +675,8 @@ class Animator:
                 for i in range(0, fill.w, 12):            # cleaning stripes
                     x = bar.x + (i + int(self.real_time * 30)) % max(fill.w, 1)
                     pygame.draw.line(surf, (255, 255, 255), (x, bar.y + 2), (x + 5, bar.bottom - 2), 2)
-                self.text(surf, f"cleaning after {room['case']}", (x_text, r.y + 50), self.font)
+                self.text(surf, "cleaning", (x_text, r.y + 48), self.font)
+                self.text(surf, f"after {room['case']}", (x_text, r.y + 68), self.small, MUTED)
                 self.text(surf, f"{self.now - room['t0']:.0f} / {room['t1'] - room['t0']:.0f} min",
                           (bar.x, bar.y - 4), self.small, INK, "bottomleft")
             else:
@@ -481,10 +687,10 @@ class Animator:
                             and c.name not in self.cancel_time:
                         if nxt is None or c.planned_start < nxt.planned_start:
                             nxt = c
-                self.text(surf, "ready", (x_text, r.y + 50), self.font, GOOD)
+                self.text(surf, "ready", (x_text, r.y + 48), self.font, GOOD)
                 if nxt:
-                    self.text(surf, f"next: {nxt.name} at {clock(nxt.planned_start)}", (x_text, r.y + 70),
-                              self.small, MUTED)
+                    self.text(surf, f"next: {nxt.name}", (x_text, r.y + 68), self.small, MUTED)
+                    self.text(surf, f"at {clock(nxt.planned_start)}", (x_text, r.y + 84), self.small, MUTED)
         y = self._recovery_y()
         pygame.draw.rect(surf, FLOOR, (CENTER.x, y - 11, CENTER.w - 12, 22))
         self.text(surf, "Recovery", (CENTER.x + 14, y), self.bold, GOOD, "midleft")
@@ -688,6 +894,8 @@ class Animator:
             pygame.draw.rect(surf, FLOOR, (LEFT.right - 10, y - 9, CORRIDOR_X - LEFT.right + 10, 18))
         y = self._cancel_y()          # cancelled strip
         pygame.draw.rect(surf, FLOOR, (LEFT.x + 8, y - 9, CORRIDOR_X - LEFT.x - 8, 18), border_radius=4)
+        # staff door (cleaners)
+        pygame.draw.rect(surf, STAFF, (CORRIDOR_X - 11, LEFT.bottom - 5, 22, 5), border_radius=2)
         img = self.tiny.render("CORRIDOR", True, FLOOR_LINE)
         img = pygame.transform.rotate(img, 90)
         surf.blit(img, img.get_rect(center=(CORRIDOR_X, (self._lane_y("resume") + self._recovery_y()) / 2)))
@@ -706,8 +914,17 @@ class Animator:
                 pygame.draw.line(surf, EMERG, (tok.x - 7, tok.y - 7), (tok.x + 7, tok.y + 7), 3)
                 pygame.draw.line(surf, EMERG, (tok.x - 7, tok.y + 7), (tok.x + 7, tok.y - 7), 3)
             elif name in self.resume_q:
-                self.text(surf, f"OR{self.cases[name].segments[-1][0] + 1}", (tok.x, tok.y + 16),
+                self.text(surf, f"OR{self.cases[name].segments[-1][0] + 1}", (tok.x, tok.y + 12),
                           self.small, RESUME, "midtop")
+        # cleaners
+        for cl in self.cleaners.values():
+            if cl.moving:
+                bob = abs(math.sin(self.real_time * 14)) * 2           # walking
+                mop = 0.0
+            else:
+                bob = 0
+                mop = math.sin(self.real_time * 7) * 4                   # mopping
+            self.draw_person(surf, cl.x, cl.y - bob, STAFF, alpha=cl.alpha, mop=mop if mop else 0.001)
         if self.paused and self.now >= self.T:
             self.draw_summary(surf)
 
