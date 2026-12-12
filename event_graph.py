@@ -1,13 +1,15 @@
-"""Draws the event graph of the OR scheduling model (Schruben notation) -> event_graph.png"""
+# event graph drawing -> event_graph.png
 import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, FancyArrowPatch
 
-R = 1.0                                   # vertex radius (data units)
-XLIM, YLIM, FIG_W = (-0.8, 19.8), (-4.6, 16.4), 16.0
-PPU = FIG_W * 72 / (XLIM[1] - XLIM[0])    # points per data unit
+R = 1.0                     # vertex radius
+XLIM = (-0.8, 19.8)
+YLIM = (-4.6, 16.4)
+FIG_W = 16.0
+PPU = FIG_W * 72 / (XLIM[1] - XLIM[0])    # points per unit
 
 NODES = {
-    # key: (x, y, label, state change)
+    # x, y, name, state change
     "run":     (0.5, 5.5, "Run", "S_k = idle\nQ = R = 0"),
     "eready":  (4.6, 8.6, "Elective\nReady", "Q_k += 1"),
     "estart":  (9.0, 8.6, "Start\nElective", "Q_k -= 1\nS_k = surgery"),
@@ -21,12 +23,11 @@ NODES = {
 }
 EMERGENCY_NODES = ("earr", "eqstart", "preempt")
 
-# (from, to, delay, condition, curvature, dashed, label position s, label offset (dx, dy))
+# from, to, delay, condition, curve, dashed, label pos, label offset
 EDGES = [
     ("run", "eready", "a_i (planned start)", "", 0.0, False, 0.5, (-1.1, 0.3)),
     ("run", "earr", "t_A ~ Exp(180)", "", 0.0, False, 0.5, (-0.9, -0.3)),
-    # The cancellation rule is checked when OR k becomes available to the elective at the head of Q_k:
-    # F_k = (t + p_k <= 18:30). Fits -> StartElective, does not fit -> Cancel.
+    # F_k: fits before 18:30
     ("eready", "estart", "", "(S_k = idle & F_k)", 0.0, False, 0.5, (0, -0.34)),
     ("eready", "cancel", "", "(S_k = idle\n& not F_k)", 0.0, False, 0.5, (-1.05, 0)),
     ("cancel", "estart", "", "(Q_k > 0\n& F_k)", 0.0, False, 0.5, (0.85, 0)),
@@ -44,12 +45,14 @@ EDGES = [
     ("resume", "esurg", "r_i", "", 0.0, False, 0.3, (-0.45, 0)),
 ]
 
-INK, COND = "#1f3b57", "#8b1e1e"
+INK = "#1f3b57"
+COND = "#8b1e1e"           # condition color
 
 
 def _point_on_arc(p0, p1, rad, s):
-    """Point at fraction s along a matplotlib arc3 connection (quadratic Bezier)."""
-    (x0, y0), (x1, y1) = p0, p1
+    # label position on curved edge
+    x0, y0 = p0
+    x1, y1 = p1
     cx = (x0 + x1) / 2 + rad * (y1 - y0)
     cy = (y0 + y1) / 2 - rad * (x1 - x0)
     return ((1 - s) ** 2 * x0 + 2 * (1 - s) * s * cx + s ** 2 * x1,
@@ -63,18 +66,23 @@ def draw(path="event_graph.png", dpi=160):
     ax.set_aspect("equal")
     ax.axis("off")
 
-    for key, (x, y, label, change) in NODES.items():
-        fc = "#fde4e4" if key in EMERGENCY_NODES else "#dfeaf6"
+    # vertices
+    for key in NODES:
+        x, y, label, change = NODES[key]
+        if key in EMERGENCY_NODES:
+            fc = "#fde4e4"
+        else:
+            fc = "#dfeaf6"
         ax.add_patch(Circle((x, y), R, fc=fc, ec=INK, lw=1.8, zorder=3))
         ax.text(x, y + 0.22, label, ha="center", va="bottom", fontsize=10.5, weight="bold", zorder=4,
                 linespacing=1.0)
         ax.text(x, y + 0.12, "{" + change + "}", ha="center", va="top", fontsize=7.6, color="#333",
                 zorder=4, linespacing=1.05)
 
-    # self-loops: EmergencyArrival schedules the next arrival; Cancel cancels the next elective in Q_k
-    # if it does not fit either.
-    for key, delay, cond in (("earr", "t_A ~ Exp(180)", "(t + t_A < 18:00)"),
-                             ("cancel", "", "(Q_k > 0 & not F_k)")):
+    # self loops
+    loops = [("earr", "t_A ~ Exp(180)", "(t + t_A < 18:00)"),
+             ("cancel", "", "(Q_k > 0 & not F_k)")]
+    for key, delay, cond in loops:
         x, y = NODES[key][:2]
         ax.add_patch(FancyArrowPatch((x - 0.6, y + 0.8), (x + 0.6, y + 0.8),
                                      connectionstyle="arc3,rad=-1.6", arrowstyle="-|>", mutation_scale=16,
@@ -88,22 +96,34 @@ def draw(path="event_graph.png", dpi=160):
             ax.text(x, y + 2.35, cond, ha="center", va="bottom", fontsize=9, color=COND, zorder=5,
                     bbox=dict(fc="white", ec="none", pad=0.3))
 
-    for a, b, delay, cond, rad, dashed, s, (dx, dy) in EDGES:
-        p0, p1 = NODES[a][:2], NODES[b][:2]
+    # edges
+    for edge in EDGES:
+        a, b, delay, cond, rad, dashed, s, offset = edge
+        dx, dy = offset
+        p0 = NODES[a][:2]
+        p1 = NODES[b][:2]
+        if dashed:
+            style = "--"          # cancelling edge
+        else:
+            style = "-"
         ax.add_patch(FancyArrowPatch(p0, p1, connectionstyle=f"arc3,rad={rad}", arrowstyle="-|>",
-                                     mutation_scale=16, lw=1.5, color=INK,
-                                     linestyle="--" if dashed else "-",
+                                     mutation_scale=16, lw=1.5, color=INK, linestyle=style,
                                      shrinkA=R * PPU, shrinkB=R * PPU + 1.5, zorder=2))
         lx, ly = _point_on_arc(p0, p1, rad, s)
-        if delay:
-            ax.text(lx + dx, ly + dy + (0.02 if cond else 0), delay, ha="center",
-                    va="bottom" if cond else "center", fontsize=9, zorder=5,
+        # delay above, condition below
+        if delay and cond:
+            ax.text(lx + dx, ly + dy + 0.02, delay, ha="center", va="bottom", fontsize=9, zorder=5,
                     bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
-        if cond:
-            ax.text(lx + dx, ly + dy - (0.02 if delay else 0), cond, ha="center",
-                    va="top" if delay else "center", fontsize=9, color=COND, zorder=5,
+            ax.text(lx + dx, ly + dy - 0.02, cond, ha="center", va="top", fontsize=9, color=COND, zorder=5,
+                    bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
+        elif delay:
+            ax.text(lx + dx, ly + dy, delay, ha="center", va="center", fontsize=9, zorder=5,
+                    bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
+        elif cond:
+            ax.text(lx + dx, ly + dy, cond, ha="center", va="center", fontsize=9, color=COND, zorder=5,
                     bbox=dict(fc="white", ec="none", alpha=0.9, pad=0.3))
 
+    # notation
     ax.text(XLIM[0] + 0.1, YLIM[0] + 0.15,
             "Vertex = event, {..} = state change.  Edge: black = time delay, red (..) = condition, "
             "dashed = cancelling edge; an edge without a delay label has delay 0.\n"
