@@ -2,6 +2,7 @@
 # The SimPy model of or_sim.py runs live: every frame the animation clock moves forward and
 # env.run(until=clock) processes all events up to that time. Then the picture is drawn from
 # the model's state (OR status, waiting lists, monitors).
+# Animasyon kendi verisini üretmez; ekrandaki her şey ORSuite'in o anki durumundan çizilir.
 #
 # Run:  python animation.py
 # Keys: SPACE pause, UP/DOWN speed, P policy, 3/4/5 ORs, B buffer 15/30, N new day, R restart, ESC quit
@@ -27,6 +28,7 @@ PURPLE = (140, 80, 170)
 
 
 def status_color(status, s):
+    # mavi = elektif ameliyat, kırmızı = acil ameliyat, turuncu = temizlik, gri = boş
     if status == "turnover":
         return ORANGE
     if status == "surgery" and s.kind == "emergency":
@@ -52,6 +54,7 @@ class Animation:
 
     def restart(self):
         """New model with the current settings, clock back to 08:00."""
+        # Bir ayar değişince (P, B, 3/4/5, N) model sıfırdan kurulur, aynı gün yeniden başlar.
         self.model = ORSuite(self.cfg, self.seed)
         self.paused = False
         self.day_over = False
@@ -61,9 +64,11 @@ class Animation:
         if self.paused or self.day_over:
             return
         env = self.model.env
+        # env.run(until=...) bu zamana kadar olan tüm olayları işler ve orada durur.
         until = env.now + SPEEDS[self.speed] * seconds
         if until > env.now:
             env.run(until=until)
+        # Gün sonunu kendimiz kontrol ediyoruz: her ameliyat bitti/iptal edildi ve tüm OR'lar boş.
         m = self.model
         all_done = all(s.cancelled or not math.isnan(s.end) for s in m.electives + m.emergencies)
         if all_done and m.status.count("idle") == self.cfg.n_ors:     # every OR is free
@@ -78,6 +83,7 @@ class Animation:
         self.text(title, x + 12, y + 8, self.bold)
 
     def draw(self):
+        # Her karede ekran baştan çizilir: başlık, kuyruklar, OR'lar, istatistikler, çizelge.
         self.screen.fill(LIGHT)
         self.draw_header()
         self.draw_queues(16, 76)
@@ -109,7 +115,7 @@ class Animation:
         gy = y + 40
         for title, queue, color in groups:
             self.text(f"{title}: {len(queue)}", x + 12, gy)
-            for i, s in enumerate(queue[:8]):
+            for i, s in enumerate(queue[:8]):              # en fazla 8 hasta kutusu (2 satır x 4)
                 cx = x + 12 + (i % 4) * 70
                 cy = gy + 24 + (i // 4) * 32
                 label = s.name if s.kind == "emergency" else f"{s.name} OR{s.room + 1}"
@@ -136,6 +142,7 @@ class Animation:
                 self.text(f"cleaning after {s.name}", bx + 10, by + 34)
             if status != "idle":
                 self.text(f"since {clock(m.since[k])}", bx + 10, by + 56, self.small)
+            # şimdiye kadarki doluluk = B_k(t) eğrisinin alanı / geçen süre
             busy = m.B[k].area(0, now) / now if now > 0 else 0
             self.text(f"busy so far: {busy:.0%}", bx + 10, by + 78, self.small)
 
@@ -170,6 +177,7 @@ class Animation:
         series = [(m.busy_ors, BLACK, "B(t)"), (m.Q_elective, BLUE, "Q elective"),
                   (m.Q_emergency, RED, "Q emergency"), (m.Q_resume, PURPLE, "Q resume")]
         for i, (monitor, color, label) in enumerate(series):
+            # basamak çizgisi: her değişim anında önce eski değerde, sonra yeni değerde bir nokta
             points = []
             value = 0
             for t, v in zip(monitor.times, monitor.values):
@@ -196,6 +204,7 @@ class Animation:
             px, py = left + s.arrival * sx, top + s.room * row
             pygame.draw.rect(self.screen, color, (px, py + 4, s.planned * sx, 16), 1)
             self.text(s.name + (" cancelled" if s.cancelled else ""), px + 3, py + 5, self.small, color)
+        # henüz bitmemiş dönem de "şu an"a kadar çizilir
         periods = list(m.periods)                            # finished periods + current ones
         for k in range(self.cfg.n_ors):
             if m.status[k] != "idle":
@@ -205,6 +214,7 @@ class Animation:
             pygame.draw.rect(self.screen, status_color(status, s), (px, py + 22, (b - a) * sx, 20))
             if status == "surgery" and (b - a) * sx > 26:
                 self.text(s.name, px + 3, py + 24, self.small, WHITE)
+        # siyah dikey çizgi = 18:00, kırmızı dikey çizgi = şu anki saat
         pygame.draw.line(self.screen, BLACK, (left + DAY_END * sx, top), (left + DAY_END * sx, top + 5 * row), 2)
         pygame.draw.line(self.screen, RED, (left + now * sx, top), (left + now * sx, top + 5 * row), 2)
 
@@ -238,6 +248,7 @@ class Animation:
     def run(self):
         timer = pygame.time.Clock()
         running = True
+        # Saniyede 30 kare: tuşları oku -> modeli ilerlet -> ekranı çiz.
         while running:
             seconds = timer.tick(30) / 1000
             for event in pygame.event.get():

@@ -1,5 +1,7 @@
 # Hospital Operating Room (OR) Scheduling - SimPy model (SENG 331, Project 11)
 # Time unit: minutes. t = 0 is 08:00, t = 600 is 18:00.
+# Genel fikir: her hasta bir SimPy process'i, her ameliyathane (OR) kapasitesi 1 olan bir resource.
+# Bir simülasyon günü = bir replikasyon.
 import math
 from dataclasses import dataclass
 
@@ -19,12 +21,14 @@ DAY_END = 600                                    # 18:00
 CANCEL_LIMIT = 630                               # 18:30: a case that would end later is cancelled
 
 # priority of a request on an OR (smaller number = served first)
+# OR boşalınca SimPy önce aciliyi, sonra yarım kalan elektifi, en son yeni elektifi alır.
 EMERGENCY, RESUME, ELECTIVE = 0, 1, 2
 
 
 @dataclass
 class Config:
     """The factors we change in the experiments."""
+    # Deneylerde sadece bu değerler değişir, diğer parametreler sabit kalır.
     n_ors: int = 4                        # number of ORs (3 / 5)
     buffer: float = 15                    # planned gap between two cases (15 / 30 min)
     policy: str = "preempt"               # "preempt" or "next_gap"
@@ -38,6 +42,7 @@ def clock(t):
 
 
 # ---------- 2. Patients and the daily plan ----------
+# Bir ameliyatın bilgileri; start / end / cancelled simülasyon sırasında doldurulur.
 @dataclass
 class Surgery:
     name: str
@@ -54,6 +59,7 @@ class Surgery:
 
 def lognormal(rng, mean, sd):
     """Lognormal sample with the given mean and standard deviation."""
+    # numpy, alttaki normal dağılımın mu ve sigma'sını ister; bunları ortalama ve sd'den hesaplıyoruz.
     sigma = math.sqrt(math.log(1 + (sd / mean) ** 2))
     mu = math.log(mean) - sigma ** 2 / 2
     return rng.lognormal(mu, sigma)
@@ -61,6 +67,8 @@ def lognormal(rng, mean, sd):
 
 def make_day(cfg, seed):
     """All random inputs of one day. Same seed -> same patients in every scenario."""
+    # Günün tüm rastgele değerleri baştan çekilir. Faktörlere bağlı olmadıkları için
+    # her senaryo aynı hastaları görür (common random numbers).
     rng = np.random.default_rng(seed)
     electives = []
     for i in range(rng.integers(8, 13)):                      # 8 to 12 electives
@@ -70,6 +78,7 @@ def make_day(cfg, seed):
                                  lognormal(rng, mean, CV * mean),
                                  rng.triangular(*TURNOVER)))
     emergencies = []
+    # Poisson süreci: iki acil arasındaki süre üstel dağılır; 18:00'e kadar acil üretilir.
     t = rng.exponential(cfg.emergency_interarrival)           # Poisson arrivals
     while t < DAY_END:
         emergencies.append(Surgery(f"E{len(emergencies) + 1}", "emergency", EMERGENCY_MEAN,
@@ -82,6 +91,7 @@ def make_day(cfg, seed):
 def make_plan(electives, cfg):
     """Greedy plan: each case goes to the OR whose plan ends first.
     planned start of the next case = planned start + planned duration + buffer."""
+    # Plan gerçek süreyi bilmez, türün ortalama süresini kullanır. Gerçek süre uzarsa gecikme oluşur.
     plan_end = [0] * cfg.n_ors
     for s in electives:
         k = plan_end.index(min(plan_end))
@@ -93,6 +103,8 @@ def make_plan(electives, cfg):
 # ---------- 3. Statistics: a step function X(t) ----------
 class Monitor:
     """Records X(t) (a queue length, B(t), ...) every time it changes."""
+    # Kuyruk uzunluğu gibi değerler sadece olay anlarında değişir (basamak fonksiyonu).
+    # Zaman ortalaması = eğrinin altındaki alan / toplam süre.
 
     def __init__(self, env):
         self.env = env
@@ -113,6 +125,7 @@ class Monitor:
         """Integral of X(t) from start to end."""
         total = 0.0
         for i in range(len(self.times)):
+            # i. basamak [t0, t1) aralığında sabit; [start, end] ile kesişen kısmı alana eklenir
             t0 = self.times[i]
             t1 = self.times[i + 1] if i + 1 < len(self.times) else end
             overlap = min(t1, end) - max(t0, start)
@@ -155,11 +168,13 @@ class ORSuite:
         self.resume_waits = []
         self.preemptions = 0
 
+        # Her elektif kendi process'i olarak başlar; aciller tek bir "geliş" process'inden üretilir.
         for s in self.electives:
             self.env.process(self.elective(s))
         self.env.process(self.emergency_arrivals())
 
     # --- helpers ---
+    # join / leave: bekleme listesini ve onun Monitor'ünü birlikte günceller.
     def join(self, queue, monitor, s):
         queue.append(s)
         monitor.set(len(queue))
@@ -169,6 +184,7 @@ class ORSuite:
         monitor.set(len(queue))
 
     def set_status(self, k, status, s=None):
+        # OR durumu değişince: biten dönemi Gantt listesine yaz, B_k(t) ve meşgul OR sayısını güncelle.
         now = self.env.now
         if self.status[k] != "idle" and now > self.since[k]:
             self.periods.append((k, self.since[k], now, self.status[k], self.patient[k]))
@@ -180,6 +196,7 @@ class ORSuite:
 
     def or_to_preempt(self):
         """Preempt policy: an idle OR, else the elective surgery that started last (None if none)."""
+        # rooms[k].count == 0: OR'u şu an kullanan istek yok, yani OR boş.
         for k in range(self.cfg.n_ors):
             if self.rooms[k].count == 0:
                 return k
@@ -204,6 +221,7 @@ class ORSuite:
         self.leave(self.waiting_elective, self.Q_elective, s)
 
         # Cancel: the case would end after 18:30
+        # Karar planlanan süreyle verilir, çünkü gerçek süre ameliyat bitmeden bilinmez.
         if env.now + s.planned > CANCEL_LIMIT:
             s.cancelled = True
             self.L.add(-1)
@@ -211,6 +229,7 @@ class ORSuite:
             return
 
         # StartElective
+        # Ameliyat kesilebilir: kalan süre saklanır, OR tekrar alınınca kalan süre kadar devam edilir.
         s.start = env.now
         remaining = s.duration
         while remaining > 0:
@@ -223,6 +242,7 @@ class ORSuite:
                 remaining -= env.now - t0
                 self.preemptions += 1
                 stopped = env.now
+                # Kesilen istek SimPy tarafından OR'dan çıkarılır, bu yüzden yeni bir istek açılır.
                 self.join(self.waiting_resume, self.Q_resume, s)
                 req = room.request(priority=RESUME)
                 yield req                           # ResumeElective
@@ -243,6 +263,8 @@ class ORSuite:
         k = None
         if self.cfg.policy == "preempt":
             k = self.or_to_preempt()
+        # preempt politikasında kesilecek elektif yoksa (hepsi acil ya da temizlikte) k = None olur
+        # ve acil, next_gap'teki gibi ilk boşalan OR'u bekler.
         if k is not None:
             # preempt: take OR k now (the elective in it gets an Interrupt)
             req = self.rooms[k].request(priority=EMERGENCY, preempt=True)
@@ -272,6 +294,7 @@ class ORSuite:
 
     def end_surgery(self, s, req):
         """EndSurgery -> turnover -> EndTurnover (same for electives and emergencies)."""
+        # Hasta ameliyat bitince sistemden çıkar (L azalır); OR ise temizlik bitene kadar dolu kalır.
         s.end = self.env.now
         self.L.add(-1)
         self.set_status(s.room, "turnover", s)
@@ -285,6 +308,7 @@ class ORSuite:
         return self.results()
 
     def results(self):
+        # Hocanın istediği tüm çıktılar tek sözlükte; replicate() her gün için bunlardan bir satır yapar.
         T = self.env.now                            # end of the day
         n = self.cfg.n_ors
         done = [s for s in self.electives if not s.cancelled]
@@ -292,6 +316,7 @@ class ORSuite:
         busy = [b.area(0, DAY_END) for b in self.B]   # busy minutes 08-18 per OR
         r = {
             # average delay in each queue [min]
+            # gecikme = gerçek başlangıç - planlanan başlangıç (acil için: geliş zamanı)
             "delay_elective": mean([s.start - s.arrival for s in done]),
             "delay_emergency": mean([s.start - s.arrival for s in self.emergencies]),
             "delay_resume": mean(self.resume_waits),
@@ -305,6 +330,7 @@ class ORSuite:
             "Lq_resume": self.Q_resume.time_average(T),
             "L_system": self.L.time_average(T),
             # project outputs
+            # kullanım sadece mesai içinde (08-18) ölçülür; 18:00'den sonraki dolu süre overtime'dır
             "late": sum(s.end > DAY_END for s in everyone),          # finished after 18:00
             "cancelled": sum(s.cancelled for s in self.electives),
             "preemptions": self.preemptions,
@@ -317,6 +343,7 @@ class ORSuite:
 
 
 def mean(values):
+    # O gün o kuyrukta kimse yoksa ortalama tanımsızdır: NaN döner.
     return sum(values) / len(values) if values else math.nan
 
 
@@ -328,6 +355,7 @@ def replicate(cfg, n):
 
 def confidence_interval(x, conf=0.95):
     """Mean and t half-width. Days without a value (NaN) are skipped."""
+    # yarı genişlik h = t(n-1, 0.975) * s / sqrt(n); güven aralığı = ortalama ± h
     x = pd.Series(x).dropna()
     h = stats.t.ppf((1 + conf) / 2, len(x) - 1) * x.std() / math.sqrt(len(x))
     return x.mean(), h
@@ -335,6 +363,7 @@ def confidence_interval(x, conf=0.95):
 
 def replications_needed(x, beta, conf=0.95):
     """Smallest n with t(n-1) * s / sqrt(n) <= beta; s comes from the pilot run (Law & Kelton)."""
+    # Pilot çalıştırmanın s değeri sabit tutulur, yarı genişlik beta'nın altına inene kadar n artırılır.
     s = pd.Series(x).dropna().std()
     n = 2
     while stats.t.ppf((1 + conf) / 2, n - 1) * s / math.sqrt(n) > beta:
@@ -343,5 +372,6 @@ def replications_needed(x, beta, conf=0.95):
 
 
 if __name__ == "__main__":
+    # Hızlı kontrol: tek bir günü çalıştırıp sonuçları yazdırır.
     for key, value in ORSuite(Config(), seed=1).run().items():
         print(f"{key:16s} {value:8.2f}")
