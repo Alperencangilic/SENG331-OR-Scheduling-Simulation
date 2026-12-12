@@ -1,425 +1,347 @@
-# OR scheduling - SimPy model
-# time unit: minutes, t=0 is 08:00, t=600 is 18:00
-from dataclasses import dataclass, field, replace
+# Hospital Operating Room (OR) Scheduling - SimPy model (SENG 331, Project 11)
+# Time unit: minutes. t = 0 is 08:00, t = 600 is 18:00.
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 import simpy
-from scipy import stats as st
+from scipy import stats
 
-# ===== constants =====
-DAY_START = 8 * 60          # 08:00
-TYPE_NAMES = ("short", "medium", "long")
+# ---------- 1. Parameters ----------
+SURGERY_TYPES = ["short", "medium", "long"]
+TYPE_PROBS = [0.3, 0.4, 0.3]                     # share of short / medium / long cases
+MEAN_DURATION = {"short": 60, "medium": 120, "long": 180}
+CV = 0.30                                        # std. dev. = 30 % of the mean (assumption)
+TURNOVER = (15, 25, 35)                          # Triangular(min, mode, max) cleaning time
+EMERGENCY_MEAN, EMERGENCY_SD = 90, 45            # emergency surgery duration (assumption)
+DAY_END = 600                                    # 18:00
+CANCEL_LIMIT = 630                               # 18:30: a case that would end later is cancelled
 
-# request priorities
-PRIO_EMERGENCY = 0
-PRIO_RESUME = 1
-PRIO_ELECTIVE = 2
+# priority of a request on an OR (smaller number = served first)
+EMERGENCY, RESUME, ELECTIVE = 0, 1, 2
 
-# OR states
-IDLE, SURGERY, TURNOVER = 0, 1, 2
 
-POLICIES = ("preempt", "next_gap")
+@dataclass
+class Config:
+    """The factors we change in the experiments."""
+    n_ors: int = 4                        # number of ORs (3 / 5)
+    buffer: float = 15                    # planned gap between two cases (15 / 30 min)
+    policy: str = "preempt"               # "preempt" or "next_gap"
+    emergency_interarrival: float = 180   # mean time between emergencies (2-4 h)
 
 
 def clock(t):
-    m = int(round(DAY_START + t))
+    """Simulation time -> 'HH:MM'."""
+    m = round(8 * 60 + t)
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
-# ===== config =====
+# ---------- 2. Patients and the daily plan ----------
 @dataclass
-class Config:
-    # factors
-    n_ors: int = 4
-    buffer: float = 15.0
-    policy: str = "preempt"
-    # electives
-    electives_min: int = 8
-    electives_max: int = 12
-    type_probs: tuple = (0.3, 0.4, 0.3)
-    type_means: tuple = (60.0, 120.0, 180.0)
-    type_cv: float = 0.30
-    # turnover, emergencies
-    turnover: tuple = (15.0, 25.0, 35.0)      # triangular
-    emerg_interarrival: float = 180.0         # exponential mean
-    emerg_mean: float = 90.0
-    emerg_sd: float = 45.0
-    # day end, cancel rule
-    regular_end: float = 600.0                # 18:00
-    overtime_tolerance: float = 30.0          # cancel limit 18:30
-
-
-# ===== cases and inputs =====
-@dataclass
-class Case:
+class Surgery:
     name: str
-    kind: str                  # elective / emergency
-    stype: int                 # 0 short, 1 medium, 2 long, -1 emergency
-    duration: float            # real duration
-    turnover: float
-    planned_dur: float         # type mean
-    room: int = -1
-    planned_start: float = math.nan
-    arrival: float = math.nan
+    kind: str                  # short / medium / long / emergency
+    planned: float             # planned duration = mean of its type
+    duration: float            # real duration (random)
+    turnover: float            # cleaning time after the surgery (random)
+    arrival: float = 0         # elective: planned start, emergency: arrival time
+    room: int = -1             # OR index 0, 1, ...
     start: float = math.nan
     end: float = math.nan
     cancelled: bool = False
-    preemptions: int = 0
-    segments: list = field(default_factory=list)   # (room, start, end)
 
 
-def lognormal_params(mean, sd):
-    sigma2 = math.log(1.0 + (sd / mean) ** 2)
-    return math.log(mean) - sigma2 / 2.0, math.sqrt(sigma2)
+def lognormal(rng, mean, sd):
+    """Lognormal sample with the given mean and standard deviation."""
+    sigma = math.sqrt(math.log(1 + (sd / mean) ** 2))
+    mu = math.log(mean) - sigma ** 2 / 2
+    return rng.lognormal(mu, sigma)
 
 
-def generate_day(cfg, seed):
-    # two streams -> common random numbers
-    seeds = np.random.SeedSequence(seed).spawn(2)
-    rng_el = np.random.default_rng(seeds[0])
-    rng_em = np.random.default_rng(seeds[1])
-
+def make_day(cfg, seed):
+    """All random inputs of one day. Same seed -> same patients in every scenario."""
+    rng = np.random.default_rng(seed)
     electives = []
-    n = int(rng_el.integers(cfg.electives_min, cfg.electives_max + 1))
-    for i in range(n):
-        stype = int(rng_el.choice(3, p=cfg.type_probs))
-        mean = cfg.type_means[stype]
-        mu, sigma = lognormal_params(mean, cfg.type_cv * mean)
-        duration = float(rng_el.lognormal(mu, sigma))
-        turnover = float(rng_el.triangular(*cfg.turnover))
-        electives.append(Case(f"C{i + 1:02d}", "elective", stype, duration, turnover, mean))
-
+    for i in range(rng.integers(8, 13)):                      # 8 to 12 electives
+        kind = str(rng.choice(SURGERY_TYPES, p=TYPE_PROBS))
+        mean = MEAN_DURATION[kind]
+        electives.append(Surgery(f"C{i + 1}", kind, mean,
+                                 lognormal(rng, mean, CV * mean),
+                                 rng.triangular(*TURNOVER)))
     emergencies = []
-    mu, sigma = lognormal_params(cfg.emerg_mean, cfg.emerg_sd)
-    t = 0.0
-    while True:
-        t += float(rng_em.exponential(cfg.emerg_interarrival))
-        if t >= cfg.regular_end:          # only 08-18
-            break
-        duration = float(rng_em.lognormal(mu, sigma))
-        turnover = float(rng_em.triangular(*cfg.turnover))
-        case = Case(f"E{len(emergencies) + 1}", "emergency", -1, duration, turnover, cfg.emerg_mean)
-        case.arrival = t
-        emergencies.append(case)
+    t = rng.exponential(cfg.emergency_interarrival)           # Poisson arrivals
+    while t < DAY_END:
+        emergencies.append(Surgery(f"E{len(emergencies) + 1}", "emergency", EMERGENCY_MEAN,
+                                   lognormal(rng, EMERGENCY_MEAN, EMERGENCY_SD),
+                                   rng.triangular(*TURNOVER), arrival=t))
+        t += rng.exponential(cfg.emergency_interarrival)
     return electives, emergencies
 
 
-def build_schedule(electives, cfg):
-    # greedy: OR with earliest free time
-    free = [0.0] * cfg.n_ors
-    for c in electives:
-        k = free.index(min(free))
-        c.room = k
-        c.planned_start = free[k]
-        c.arrival = free[k]
-        free[k] += c.planned_dur + cfg.buffer
-    return electives
+def make_plan(electives, cfg):
+    """Greedy plan: each case goes to the OR whose plan ends first.
+    planned start of the next case = planned start + planned duration + buffer."""
+    plan_end = [0] * cfg.n_ors
+    for s in electives:
+        k = plan_end.index(min(plan_end))
+        s.room = k
+        s.arrival = plan_end[k]
+        plan_end[k] += s.planned + cfg.buffer
 
 
-# ===== monitor =====
-class StepMonitor:
-    # X(t) step function
-    def __init__(self, env, initial=0):
+# ---------- 3. Statistics: a step function X(t) ----------
+class Monitor:
+    """Records X(t) (a queue length, B(t), ...) every time it changes."""
+
+    def __init__(self, env):
         self.env = env
-        self.t = [0.0]
-        self.x = [initial]
+        self.times = [0.0]
+        self.values = [0]
 
     def set(self, value):
-        if self.env.now == self.t[-1]:
-            self.x[-1] = value
+        if self.env.now == self.times[-1]:
+            self.values[-1] = value          # same moment: keep only the last value
         else:
-            self.t.append(self.env.now)
-            self.x.append(value)
+            self.times.append(self.env.now)
+            self.values.append(value)
 
     def add(self, delta):
-        self.set(self.x[-1] + delta)
+        self.set(self.values[-1] + delta)
 
-    def integral(self, a, b, f=None):
-        # area of f(X) on [a, b]
-        t = np.array(self.t + [max(b, self.t[-1])])
-        x = np.array(self.x, dtype=float)
-        if f is not None:
-            x = f(x)
-        lo = np.clip(t[:-1], a, b)
-        hi = np.clip(t[1:], a, b)
-        return float(np.dot(x, hi - lo))
+    def area(self, start, end):
+        """Integral of X(t) from start to end."""
+        total = 0.0
+        for i in range(len(self.times)):
+            t0 = self.times[i]
+            t1 = self.times[i + 1] if i + 1 < len(self.times) else end
+            overlap = min(t1, end) - max(t0, start)
+            if overlap > 0:
+                total += self.values[i] * overlap
+        return total
 
-    def time_average(self, T, f=None):
-        if T <= 0:
-            return 0.0
-        return self.integral(0.0, T, f) / T
-
-
-def busy(x):
-    return (x > 0).astype(float)
+    def time_average(self, T):
+        return self.area(0, T) / T
 
 
-def in_surgery(x):
-    return (x == SURGERY).astype(float)
-
-
-# ===== model =====
-class ORModel:
-    def __init__(self, cfg=Config(), seed=0, trace=False):
+# ---------- 4. The SimPy model ----------
+class ORSuite:
+    def __init__(self, cfg, seed):
         self.cfg = cfg
-        self.seed = seed
         self.env = simpy.Environment()
-        env = self.env
+        n = cfg.n_ors
+        self.rooms = [simpy.PreemptiveResource(self.env, capacity=1) for _ in range(n)]
+        self.electives, self.emergencies = make_day(cfg, seed)
+        make_plan(self.electives, cfg)
 
-        # one resource per OR
-        self.rooms = [simpy.PreemptiveResource(env, capacity=1) for _ in range(cfg.n_ors)]
-        self.state = [IDLE] * cfg.n_ors
-        self.current = [None] * cfg.n_ors
+        # state of each OR
+        self.status = ["idle"] * n          # idle / surgery / turnover
+        self.patient = [None] * n           # surgery in the OR
+        self.since = [0.0] * n              # time of the last status change
+        self.periods = []                   # (OR, start, end, status, surgery) -> Gantt chart
 
-        self.electives, self.emergencies = generate_day(cfg, seed)
-        build_schedule(self.electives, cfg)
+        # who is waiting now
+        self.waiting_elective = []
+        self.waiting_emergency = []
+        self.waiting_resume = []
 
-        # monitors
-        self.q_elective = StepMonitor(env)
-        self.q_elective_room = [StepMonitor(env) for _ in range(cfg.n_ors)]
-        self.q_emergency = StepMonitor(env)
-        self.q_resume = StepMonitor(env)
-        self.in_system = StepMonitor(env)
-        self.room_mon = [StepMonitor(env, IDLE) for _ in range(cfg.n_ors)]
-
+        # statistics
+        self.Q_elective = Monitor(self.env)         # electives waiting for their OR
+        self.Q_emergency = Monitor(self.env)        # emergencies waiting for any OR
+        self.Q_resume = Monitor(self.env)           # preempted electives waiting to continue
+        self.L = Monitor(self.env)                  # patients in the system
+        self.B = [Monitor(self.env) for _ in range(n)]   # B_k(t) = 1 if OR k is busy
+        self.busy_ors = Monitor(self.env)           # number of busy ORs
         self.resume_waits = []
-        self.n_preemptions = 0
-        self.trace = [] if trace else None     # for animation
+        self.preemptions = 0
 
-    def log(self, ev, case, room=None, **info):
-        if self.trace is not None:
-            self.trace.append(dict(t=self.env.now, ev=ev, case=case.name, kind=case.kind,
-                                   stype=case.stype, room=room, **info))
+        for s in self.electives:
+            self.env.process(self.elective(s))
+        self.env.process(self.emergency_arrivals())
 
-    def set_room(self, k, state, case=None):
-        self.state[k] = state
-        self.current[k] = case
-        self.room_mon[k].set(state)
+    # --- helpers ---
+    def join(self, queue, monitor, s):
+        queue.append(s)
+        monitor.set(len(queue))
 
-    def preempt_target(self):
-        # idle OR first
+    def leave(self, queue, monitor, s):
+        queue.remove(s)
+        monitor.set(len(queue))
+
+    def set_status(self, k, status, s=None):
+        now = self.env.now
+        if self.status[k] != "idle" and now > self.since[k]:
+            self.periods.append((k, self.since[k], now, self.status[k], self.patient[k]))
+        self.status[k] = status
+        self.patient[k] = s
+        self.since[k] = now
+        self.B[k].set(0 if status == "idle" else 1)
+        self.busy_ors.set(self.cfg.n_ors - self.status.count("idle"))
+
+    def or_to_preempt(self):
+        """Preempt policy: an idle OR, else the elective surgery that started last (None if none)."""
         for k in range(self.cfg.n_ors):
             if self.rooms[k].count == 0:
                 return k
-        # else elective started last
-        target = None
+        best = None
         for k in range(self.cfg.n_ors):
-            c = self.current[k]
-            if self.state[k] == SURGERY and c.kind == "elective":
-                if target is None or c.start > self.current[target].start:
-                    target = k
-        return target
+            s = self.patient[k]
+            if self.status[k] == "surgery" and s.kind != "emergency":
+                if best is None or s.start > self.patient[best].start:
+                    best = k
+        return best
 
-    def elective(self, case):
+    # --- processes ---
+    def elective(self, s):
         env = self.env
-        k = case.room
-        room = self.rooms[k]
+        room = self.rooms[s.room]
+        # ElectiveReady: the patient is ready at the planned start time
+        yield env.timeout(s.arrival)
+        self.L.add(1)
+        self.join(self.waiting_elective, self.Q_elective, s)
+        req = room.request(priority=ELECTIVE)
+        yield req                                   # the OR is free for this case
+        self.leave(self.waiting_elective, self.Q_elective, s)
 
-        # ElectiveReady
-        yield env.timeout(case.planned_start)
-        self.q_elective.add(1)
-        self.q_elective_room[k].add(1)
-        self.in_system.add(1)
-        self.log("ready", case, k, planned=case.planned_start)
-
-        req = room.request(priority=PRIO_ELECTIVE, preempt=False)
-        yield req
-        self.q_elective.add(-1)
-        self.q_elective_room[k].add(-1)
-
-        # Cancel (overrun check)
-        if env.now + case.planned_dur > self.cfg.regular_end + self.cfg.overtime_tolerance:
-            case.cancelled = True
-            self.in_system.add(-1)
-            self.log("cancel", case, k)
+        # Cancel: the case would end after 18:30
+        if env.now + s.planned > CANCEL_LIMIT:
+            s.cancelled = True
+            self.L.add(-1)
             room.release(req)
             return
 
         # StartElective
-        case.start = env.now
-        remaining = case.duration
-        while True:
-            self.set_room(k, SURGERY, case)
-            self.log("start", case, k, end=env.now + remaining, resumed=case.preemptions > 0)
+        s.start = env.now
+        remaining = s.duration
+        while remaining > 0:
+            self.set_status(s.room, "surgery", s)
             t0 = env.now
             try:
-                yield env.timeout(remaining)       # EndSurgery
-                case.segments.append((k, t0, env.now))
-                break
-            except simpy.Interrupt:
-                # Preempt
-                case.segments.append((k, t0, env.now))
+                yield env.timeout(remaining)        # EndSurgery
+                remaining = 0
+            except simpy.Interrupt:                 # Preempt: an emergency took the OR
                 remaining -= env.now - t0
-                case.preemptions += 1
-                self.n_preemptions += 1
-                self.q_resume.add(1)
-                self.log("preempted", case, k, remaining=remaining)
-                t_wait = env.now
-                req = room.request(priority=PRIO_RESUME, preempt=False)
-                yield req                          # ResumeElective
-                self.q_resume.add(-1)
-                self.resume_waits.append(env.now - t_wait)
+                self.preemptions += 1
+                stopped = env.now
+                self.join(self.waiting_resume, self.Q_resume, s)
+                req = room.request(priority=RESUME)
+                yield req                           # ResumeElective
+                self.leave(self.waiting_resume, self.Q_resume, s)
+                self.resume_waits.append(env.now - stopped)
+        yield from self.end_surgery(s, req)
 
-        case.end = env.now
-        self.in_system.add(-1)
-        self.log("end", case, k)
+    def emergency_arrivals(self):
+        # EmergencyArrival: start one process per emergency at its arrival time
+        for s in self.emergencies:
+            yield self.env.timeout(s.arrival - self.env.now)
+            self.env.process(self.emergency(s))
 
-        # EndTurnover
-        self.set_room(k, TURNOVER, case)
-        self.log("turnover", case, k, end=env.now + case.turnover)
-        yield env.timeout(case.turnover)
-        self.set_room(k, IDLE)
-        self.log("free", case, k)
-        room.release(req)
-
-    def emergency(self, case):
+    def emergency(self, s):
         env = self.env
-        self.q_emergency.add(1)
-        self.in_system.add(1)
-        self.log("arrive", case)
-
+        self.L.add(1)
+        self.join(self.waiting_emergency, self.Q_emergency, s)
         k = None
         if self.cfg.policy == "preempt":
-            k = self.preempt_target()
-
+            k = self.or_to_preempt()
         if k is not None:
-            # preempt policy
-            req = self.rooms[k].request(priority=PRIO_EMERGENCY, preempt=True)
+            # preempt: take OR k now (the elective in it gets an Interrupt)
+            req = self.rooms[k].request(priority=EMERGENCY, preempt=True)
             yield req
         else:
-            # next gap: first free OR
-            reqs = [r.request(priority=PRIO_EMERGENCY, preempt=False) for r in self.rooms]
+            # next gap: ask every OR and take the first one that becomes free
+            reqs = [room.request(priority=EMERGENCY, preempt=False) for room in self.rooms]
             yield env.any_of(reqs)
-            for i in range(len(reqs)):
-                if reqs[i].triggered:
-                    k = i
-                    break
-            for i in range(len(reqs)):
+            k = 0
+            while not reqs[k].triggered:
+                k += 1
+            for i in range(len(reqs)):              # give back / cancel the other requests
                 if i != k:
                     if reqs[i].triggered:
                         self.rooms[i].release(reqs[i])
                     else:
                         reqs[i].cancel()
             req = reqs[k]
+        self.leave(self.waiting_emergency, self.Q_emergency, s)
 
         # StartEmergency
-        self.q_emergency.add(-1)
-        case.room = k
-        case.start = env.now
-        self.set_room(k, SURGERY, case)
-        self.log("start", case, k, end=env.now + case.duration, resumed=False)
-        yield env.timeout(case.duration)           # EndSurgery
-        case.segments.append((k, case.start, env.now))
-        case.end = env.now
-        self.in_system.add(-1)
-        self.log("end", case, k)
+        s.room = k
+        s.start = env.now
+        self.set_status(k, "surgery", s)
+        yield env.timeout(s.duration)               # EndSurgery
+        yield from self.end_surgery(s, req)
 
-        self.set_room(k, TURNOVER, case)
-        self.log("turnover", case, k, end=env.now + case.turnover)
-        yield env.timeout(case.turnover)           # EndTurnover
-        self.set_room(k, IDLE)
-        self.log("free", case, k)
-        self.rooms[k].release(req)
+    def end_surgery(self, s, req):
+        """EndSurgery -> turnover -> EndTurnover (same for electives and emergencies)."""
+        s.end = self.env.now
+        self.L.add(-1)
+        self.set_status(s.room, "turnover", s)
+        yield self.env.timeout(s.turnover)
+        self.set_status(s.room, "idle")
+        self.rooms[s.room].release(req)             # next request in priority order gets the OR
 
-    def emergency_source(self):
-        # EmergencyArrival
-        for case in self.emergencies:
-            yield self.env.timeout(case.arrival - self.env.now)
-            self.env.process(self.emergency(case))
-
+    # --- one day ---
     def run(self):
-        for case in self.electives:
-            self.env.process(self.elective(case))
-        self.env.process(self.emergency_source())
-        self.env.run()
-        return self.summary()
+        self.env.run()                              # until the last OR is free
+        return self.results()
 
-    def summary(self):
-        cfg = self.cfg
-        T = self.env.now           # day end
-        R = cfg.regular_end
-        done_el = [c for c in self.electives if not c.cancelled]
-        emerg = self.emergencies
-        all_done = done_el + emerg
-
-        res = {}
-        res["n_elective"] = len(self.electives)
-        res["n_emergency"] = len(emerg)
-        res["n_cancelled"] = sum(c.cancelled for c in self.electives)
-        res["n_preemptions"] = self.n_preemptions
-        # delay in queue
-        res["delay_elective"] = mean([c.start - c.planned_start for c in done_el])
-        res["delay_emergency"] = mean([c.start - c.arrival for c in emerg])
-        res["delay_resume"] = mean(self.resume_waits)
-        # time in system
-        res["tis_elective"] = mean([c.end - c.arrival for c in done_el])
-        res["tis_emergency"] = mean([c.end - c.arrival for c in emerg])
-        res["tis_all"] = mean([c.end - c.arrival for c in all_done])
-        # time-avg numbers
-        res["Lq_elective"] = self.q_elective.time_average(T)
-        res["Lq_emergency"] = self.q_emergency.time_average(T)
-        res["Lq_resume"] = self.q_resume.time_average(T)
-        res["L_system"] = self.in_system.time_average(T)
-        # project outputs
-        res["n_late"] = sum(c.end > R for c in all_done)
-        res["n_late_elective"] = sum(c.end > R for c in done_el)
-        res["n_late_emergency"] = sum(c.end > R for c in emerg)
-        res["pct_delayed_30"] = mean([(c.start - c.planned_start) > 30 for c in done_el])
-        # utilisation (surgery + turnover)
-        n = cfg.n_ors
-        res["util_regular"] = sum(m.integral(0, R, busy) for m in self.room_mon) / (n * R)
-        res["util_surgery_regular"] = sum(m.integral(0, R, in_surgery) for m in self.room_mon) / (n * R)
-        res["util_day"] = sum(m.integral(0, T, busy) for m in self.room_mon) / (n * T)
-        res["overtime"] = sum(m.integral(R, max(R, T), busy) for m in self.room_mon)
-        res["day_end"] = T
+    def results(self):
+        T = self.env.now                            # end of the day
+        n = self.cfg.n_ors
+        done = [s for s in self.electives if not s.cancelled]
+        everyone = done + self.emergencies
+        busy = [b.area(0, DAY_END) for b in self.B]   # busy minutes 08-18 per OR
+        r = {
+            # average delay in each queue [min]
+            "delay_elective": mean([s.start - s.arrival for s in done]),
+            "delay_emergency": mean([s.start - s.arrival for s in self.emergencies]),
+            "delay_resume": mean(self.resume_waits),
+            # average time in system [min]
+            "tis_elective": mean([s.end - s.arrival for s in done]),
+            "tis_emergency": mean([s.end - s.arrival for s in self.emergencies]),
+            "tis_all": mean([s.end - s.arrival for s in everyone]),
+            # time-average number in each queue and in the system
+            "Lq_elective": self.Q_elective.time_average(T),
+            "Lq_emergency": self.Q_emergency.time_average(T),
+            "Lq_resume": self.Q_resume.time_average(T),
+            "L_system": self.L.time_average(T),
+            # project outputs
+            "late": sum(s.end > DAY_END for s in everyone),          # finished after 18:00
+            "cancelled": sum(s.cancelled for s in self.electives),
+            "preemptions": self.preemptions,
+            "util": sum(busy) / (n * DAY_END),                       # OR utilisation 08-18
+            "overtime": sum(b.area(DAY_END, T) for b in self.B),     # busy OR-minutes after 18:00
+        }
         for k in range(n):
-            res[f"util_OR{k + 1}"] = self.room_mon[k].integral(0, R, busy) / R
-        return res
+            r[f"util_OR{k + 1}"] = busy[k] / DAY_END
+        return r
 
 
 def mean(values):
-    if len(values) == 0:
-        return math.nan
-    return float(np.mean(values))
+    return sum(values) / len(values) if values else math.nan
 
 
-def run_day(cfg=Config(), seed=0, trace=False):
-    model = ORModel(cfg, seed, trace)
-    model.result = model.run()
-    return model
+# ---------- 5. Replications and confidence intervals ----------
+def replicate(cfg, n):
+    """n independent days (seeds 1..n) -> one row of results per day."""
+    return pd.DataFrame([ORSuite(cfg, seed).run() for seed in range(1, n + 1)])
 
 
-# ===== replications =====
-def run_replications(cfg, n, base_seed=2025):
-    # day i -> seed 2025+i
-    rows = [run_day(cfg, base_seed + i).result for i in range(n)]
-    return pd.DataFrame(rows)
+def confidence_interval(x, conf=0.95):
+    """Mean and t half-width. Days without a value (NaN) are skipped."""
+    x = pd.Series(x).dropna()
+    h = stats.t.ppf((1 + conf) / 2, len(x) - 1) * x.std() / math.sqrt(len(x))
+    return x.mean(), h
 
 
-def mean_ci(x, conf=0.95):
-    # mean, t half-width, n
-    x = np.array(x, dtype=float)
-    x = x[~np.isnan(x)]
-    n = len(x)
-    if n == 0:
-        return math.nan, math.nan, 0
-    if n == 1:
-        return float(x[0]), math.nan, 1
-    h = st.t.ppf(0.5 + conf / 2, n - 1) * x.std(ddof=1) / math.sqrt(n)
-    return float(x.mean()), float(h), n
-
-
-def required_replications(s, beta, n0, conf=0.95, n_max=100000):
-    # smallest n with half-width <= beta
-    n = max(n0, 2)
-    while n < n_max and st.t.ppf(0.5 + conf / 2, n - 1) * s / math.sqrt(n) > beta:
+def replications_needed(x, beta, conf=0.95):
+    """Smallest n with t(n-1) * s / sqrt(n) <= beta; s comes from the pilot run (Law & Kelton)."""
+    s = pd.Series(x).dropna().std()
+    n = 2
+    while stats.t.ppf((1 + conf) / 2, n - 1) * s / math.sqrt(n) > beta:
         n += 1
     return n
 
 
 if __name__ == "__main__":
-    m = run_day(Config(), seed=1)
-    for key, val in m.result.items():
-        print(key, val)
+    for key, value in ORSuite(Config(), seed=1).run().items():
+        print(f"{key:16s} {value:8.2f}")
