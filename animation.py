@@ -48,7 +48,7 @@ class Animation:
         self.small = pygame.font.SysFont("arial", 13)
         self.big = pygame.font.SysFont("arial", 36, bold=True)
         self.cfg = Config()
-        self.seed = 151                  # same day as section 5 of the notebook
+        self.seed = 45                   # same day as section 5 of the notebook
         self.speed = 2
         self.restart()
 

@@ -4,18 +4,18 @@
 # Bir simülasyon günü = bir replikasyon.
 import math
 import random
+import statistics
 
-import numpy as np
 import pandas as pd
-import scipy.stats
 import simpy
+from scipy import stats
 
 # ---------- 1. Parameters ----------
 SURGERY_TYPES = ["short", "medium", "long"]
 TYPE_PROBS = [0.3, 0.4, 0.3]                     # share of short / medium / long cases
 MEAN_DURATION = {"short": 60, "medium": 120, "long": 180}
 CV = 0.30                                        # std. dev. = 30 % of the mean (assumption)
-TURNOVER = (15, 25, 35)                          # Triangular(min, mode, max) cleaning time
+TURNOVER_MIN, TURNOVER_MODE, TURNOVER_MAX = 15, 25, 35    # Triangular(15, 25, 35) cleaning time
 EMERGENCY_MEAN, EMERGENCY_SD = 90, 45            # emergency surgery duration (assumption)
 DAY_END = 600                                    # 18:00
 CANCEL_LIMIT = 630                               # 18:30: a case that would end later is cancelled
@@ -29,10 +29,10 @@ class Config:
     """The factors we change in the experiments."""
     # Deneylerde sadece bu değerler değişir, diğer parametreler sabit kalır.
     def __init__(self, n_ors=4, buffer=15, policy="preempt", emergency_interarrival=180):
-        self.n_ors = n_ors                                    # number of ORs (3 / 5)
-        self.buffer = buffer                                  # planned gap between two cases (15 / 30 min)
-        self.policy = policy                                  # "preempt" or "next_gap"
-        self.emergency_interarrival = emergency_interarrival  # mean time between emergencies (2-4 h)
+        self.n_ors = n_ors                                     # number of ORs (3 / 5)
+        self.buffer = buffer                                   # planned gap between two cases (15 / 30 min)
+        self.policy = policy                                   # "preempt" or "next_gap"
+        self.emergency_interarrival = emergency_interarrival   # mean time between emergencies (2-4 h)
 
 
 def clock(t):
@@ -42,8 +42,8 @@ def clock(t):
 
 
 # ---------- 2. Patients and the daily plan ----------
-# Bir ameliyatın bilgileri; start / end / cancelled simülasyon sırasında doldurulur.
 class Surgery:
+    """One surgery; start / end / cancelled are filled in during the simulation."""
     def __init__(self, name, kind, planned, duration, turnover, arrival=0):
         self.name = name
         self.kind = kind               # short / medium / long / emergency
@@ -65,26 +65,27 @@ def lognormal(rng, mean, sd):
     return rng.lognormvariate(mu, sigma)
 
 
+def turnover(rng):
+    # Dikkat: Python'da sıra triangular(min, max, mode)
+    return rng.triangular(TURNOVER_MIN, TURNOVER_MAX, TURNOVER_MODE)
+
+
 def make_day(cfg, seed):
     """All random inputs of one day. Same seed -> same patients in every scenario."""
     # Günün tüm rastgele değerleri baştan çekilir. Faktörlere bağlı olmadıkları için
     # her senaryo aynı hastaları görür (common random numbers).
     rng = random.Random(seed)
-    t_min, t_mode, t_max = TURNOVER
     electives = []
     for i in range(rng.randint(8, 12)):                       # 8 to 12 electives
         kind = rng.choices(SURGERY_TYPES, weights=TYPE_PROBS)[0]
         mean = MEAN_DURATION[kind]
-        electives.append(Surgery(f"C{i + 1}", kind, mean,
-                                 lognormal(rng, mean, CV * mean),
-                                 rng.triangular(t_min, t_max, t_mode)))
+        electives.append(Surgery(f"C{i + 1}", kind, mean, lognormal(rng, mean, CV * mean), turnover(rng)))
     emergencies = []
     # Poisson süreci: iki acil arasındaki süre üstel dağılır; 18:00'e kadar acil üretilir.
     t = rng.expovariate(1 / cfg.emergency_interarrival)       # Poisson arrivals
     while t < DAY_END:
         emergencies.append(Surgery(f"E{len(emergencies) + 1}", "emergency", EMERGENCY_MEAN,
-                                   lognormal(rng, EMERGENCY_MEAN, EMERGENCY_SD),
-                                   rng.triangular(t_min, t_max, t_mode), arrival=t))
+                                   lognormal(rng, EMERGENCY_MEAN, EMERGENCY_SD), turnover(rng), arrival=t))
         t += rng.expovariate(1 / cfg.emergency_interarrival)
     return electives, emergencies
 
@@ -152,7 +153,7 @@ class ORSuite:
         self.status = ["idle"] * n          # idle / surgery / turnover
         self.patient = [None] * n           # surgery in the OR
         self.since = [0.0] * n              # time of the last status change
-        self.periods = []                   # (OR, start, end, status, surgery) -> Gantt chart
+        self.periods = []                   # (OR, start, end, status, surgery) -> used by the animation
 
         # who is waiting now
         self.waiting_elective = []
@@ -185,7 +186,7 @@ class ORSuite:
         monitor.set(len(queue))
 
     def set_status(self, k, status, s=None):
-        # OR durumu değişince: biten dönemi Gantt listesine yaz, B_k(t) ve meşgul OR sayısını güncelle.
+        # OR durumu değişince: biten dönemi listeye yaz, B_k(t) ve meşgul OR sayısını güncelle.
         now = self.env.now
         if self.status[k] != "idle" and now > self.since[k]:
             self.periods.append((k, self.since[k], now, self.status[k], self.patient[k]))
@@ -249,7 +250,8 @@ class ORSuite:
                 yield req                           # ResumeElective
                 self.leave(self.waiting_resume, self.Q_resume, s)
                 self.resume_waits.append(env.now - stopped)
-        yield from self.end_surgery(s, req)
+        # Temizlik ayrı bir process; bitmesini bekliyoruz (dersteki "wait for another process" örneği gibi).
+        yield env.process(self.end_surgery(s, req))
 
     def emergency_arrivals(self):
         # EmergencyArrival: start one process per emergency at its arrival time
@@ -272,6 +274,7 @@ class ORSuite:
             yield req
         else:
             # next gap: ask every OR and take the first one that becomes free
+            # (bir condition event; dersteki bankada "req | timeout" ile aynı fikir)
             reqs = [room.request(priority=EMERGENCY, preempt=False) for room in self.rooms]
             yield env.any_of(reqs)
             k = 0
@@ -291,7 +294,7 @@ class ORSuite:
         s.start = env.now
         self.set_status(k, "surgery", s)
         yield env.timeout(s.duration)               # EndSurgery
-        yield from self.end_surgery(s, req)
+        yield env.process(self.end_surgery(s, req))
 
     def end_surgery(self, s, req):
         """EndSurgery -> turnover -> EndTurnover (same for electives and emergencies)."""
@@ -314,8 +317,8 @@ class ORSuite:
         n = self.cfg.n_ors
         done = [s for s in self.electives if not s.cancelled]
         everyone = done + self.emergencies
-        busy = [b.area(0, DAY_END) for b in self.B]   # busy minutes 08-18 per OR
-        r = {
+        busy = sum(b.area(0, DAY_END) for b in self.B)   # busy OR-minutes 08-18
+        return {
             # average delay in each queue [min]
             # gecikme = gerçek başlangıç - planlanan başlangıç (acil için: geliş zamanı)
             "delay_elective": mean([s.start - s.arrival for s in done]),
@@ -335,50 +338,36 @@ class ORSuite:
             "late": sum(s.end > DAY_END for s in everyone),          # finished after 18:00
             "cancelled": sum(s.cancelled for s in self.electives),
             "preemptions": self.preemptions,
-            "util": sum(busy) / (n * DAY_END),                       # OR utilisation 08-18
+            "util": busy / (n * DAY_END),                            # OR utilisation 08-18
             "overtime": sum(b.area(DAY_END, T) for b in self.B),     # busy OR-minutes after 18:00
         }
-        for k in range(n):
-            r[f"util_OR{k + 1}"] = busy[k] / DAY_END
-        return r
 
 
 def mean(values):
     # O gün o kuyrukta kimse yoksa ortalama tanımsızdır: NaN döner.
-    return sum(values) / len(values) if values else math.nan
+    return statistics.mean(values) if values else math.nan
 
 
 # ---------- 5. Replications and confidence intervals ----------
 def replicate(cfg, n):
     """n independent days (seeds 1..n) -> one row of results per day."""
-    seeds = [r + 1 for r in range(n)]
-    rows = []
-    for seed in seeds:
-        rows.append(ORSuite(cfg, seed).run())
-    return pd.DataFrame(rows)
+    return pd.DataFrame([ORSuite(cfg, seed).run() for seed in range(1, n + 1)])
 
 
-def confidence_interval(x, alpha=0.05):
-    """Mean and t half-width. Days without a value (NaN) are skipped."""
-    # yarı genişlik h = t(n-1, 1-alpha/2) * s / sqrt(n); güven aralığı = ortalama ± h
-    x = list(pd.Series(x).dropna())
+def confidence_interval(x, conf=0.95):
+    """Mean and half-width h = t(n-1, 1-alpha/2) * sqrt(S^2(n) / n). Days without a value (NaN) are skipped."""
+    x = [v for v in x if not math.isnan(v)]
     n = len(x)
-    t_critical_val = scipy.stats.t.ppf(q=1 - alpha / 2, df=n - 1)
-    h = t_critical_val * np.std(x, ddof=1) / math.sqrt(n)
-    return np.mean(x), h
+    t = stats.t.ppf((1 + conf) / 2, n - 1)
+    h = t * math.sqrt(statistics.variance(x) / n)
+    return statistics.mean(x), h
 
 
-def replications_needed(x, error_beta, alpha=0.05):
-    """n* = min{i >= n0 : t(i-1, 1-alpha/2) * sqrt(S^2(n0) / i) <= beta}, S^2(n0) from the pilot run."""
-    # Pilot çalıştırmanın varyansı sabit tutulur, yarı genişlik beta'nın altına inene kadar i birer artırılır.
-    x = pd.Series(x).dropna()
-    sampl_variance = x.var(ddof=1)
-    i = max(len(x), 2)                              # start from the pilot size n0
-    while True:
-        t_critical_val = scipy.stats.t.ppf(q=1 - alpha / 2, df=i - 1)
-        if t_critical_val * math.sqrt(sampl_variance / i) <= error_beta:
-            return i
-        i += 1
+def replications_needed(x, beta, conf=0.95):
+    """Lecture formula: n* = S^2(n) * (t(n-1, 1-alpha/2) / beta)^2, with S^2(n) and n from the pilot run."""
+    x = [v for v in x if not math.isnan(v)]
+    t = stats.t.ppf((1 + conf) / 2, len(x) - 1)
+    return math.ceil(statistics.variance(x) * (t / beta) ** 2)
 
 
 if __name__ == "__main__":
