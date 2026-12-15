@@ -3,12 +3,12 @@
 # Genel fikir: her hasta bir SimPy process'i, her ameliyathane (OR) kapasitesi 1 olan bir resource.
 # Bir simülasyon günü = bir replikasyon.
 import math
-from dataclasses import dataclass
+import random
 
 import numpy as np
 import pandas as pd
+import scipy.stats
 import simpy
-from scipy import stats
 
 # ---------- 1. Parameters ----------
 SURGERY_TYPES = ["short", "medium", "long"]
@@ -25,14 +25,14 @@ CANCEL_LIMIT = 630                               # 18:30: a case that would end 
 EMERGENCY, RESUME, ELECTIVE = 0, 1, 2
 
 
-@dataclass
 class Config:
     """The factors we change in the experiments."""
     # Deneylerde sadece bu değerler değişir, diğer parametreler sabit kalır.
-    n_ors: int = 4                        # number of ORs (3 / 5)
-    buffer: float = 15                    # planned gap between two cases (15 / 30 min)
-    policy: str = "preempt"               # "preempt" or "next_gap"
-    emergency_interarrival: float = 180   # mean time between emergencies (2-4 h)
+    def __init__(self, n_ors=4, buffer=15, policy="preempt", emergency_interarrival=180):
+        self.n_ors = n_ors                                    # number of ORs (3 / 5)
+        self.buffer = buffer                                  # planned gap between two cases (15 / 30 min)
+        self.policy = policy                                  # "preempt" or "next_gap"
+        self.emergency_interarrival = emergency_interarrival  # mean time between emergencies (2-4 h)
 
 
 def clock(t):
@@ -43,48 +43,49 @@ def clock(t):
 
 # ---------- 2. Patients and the daily plan ----------
 # Bir ameliyatın bilgileri; start / end / cancelled simülasyon sırasında doldurulur.
-@dataclass
 class Surgery:
-    name: str
-    kind: str                  # short / medium / long / emergency
-    planned: float             # planned duration = mean of its type
-    duration: float            # real duration (random)
-    turnover: float            # cleaning time after the surgery (random)
-    arrival: float = 0         # elective: planned start, emergency: arrival time
-    room: int = -1             # OR index 0, 1, ...
-    start: float = math.nan
-    end: float = math.nan
-    cancelled: bool = False
+    def __init__(self, name, kind, planned, duration, turnover, arrival=0):
+        self.name = name
+        self.kind = kind               # short / medium / long / emergency
+        self.planned = planned         # planned duration = mean of its type
+        self.duration = duration       # real duration (random)
+        self.turnover = turnover       # cleaning time after the surgery (random)
+        self.arrival = arrival         # elective: planned start, emergency: arrival time
+        self.room = -1                 # OR index 0, 1, ...
+        self.start = math.nan
+        self.end = math.nan
+        self.cancelled = False
 
 
 def lognormal(rng, mean, sd):
     """Lognormal sample with the given mean and standard deviation."""
-    # numpy, alttaki normal dağılımın mu ve sigma'sını ister; bunları ortalama ve sd'den hesaplıyoruz.
+    # lognormvariate, alttaki normal dağılımın mu ve sigma'sını ister; bunları ortalama ve sd'den hesaplıyoruz.
     sigma = math.sqrt(math.log(1 + (sd / mean) ** 2))
     mu = math.log(mean) - sigma ** 2 / 2
-    return rng.lognormal(mu, sigma)
+    return rng.lognormvariate(mu, sigma)
 
 
 def make_day(cfg, seed):
     """All random inputs of one day. Same seed -> same patients in every scenario."""
     # Günün tüm rastgele değerleri baştan çekilir. Faktörlere bağlı olmadıkları için
     # her senaryo aynı hastaları görür (common random numbers).
-    rng = np.random.default_rng(seed)
+    rng = random.Random(seed)
+    t_min, t_mode, t_max = TURNOVER
     electives = []
-    for i in range(rng.integers(8, 13)):                      # 8 to 12 electives
-        kind = str(rng.choice(SURGERY_TYPES, p=TYPE_PROBS))
+    for i in range(rng.randint(8, 12)):                       # 8 to 12 electives
+        kind = rng.choices(SURGERY_TYPES, weights=TYPE_PROBS)[0]
         mean = MEAN_DURATION[kind]
         electives.append(Surgery(f"C{i + 1}", kind, mean,
                                  lognormal(rng, mean, CV * mean),
-                                 rng.triangular(*TURNOVER)))
+                                 rng.triangular(t_min, t_max, t_mode)))
     emergencies = []
     # Poisson süreci: iki acil arasındaki süre üstel dağılır; 18:00'e kadar acil üretilir.
-    t = rng.exponential(cfg.emergency_interarrival)           # Poisson arrivals
+    t = rng.expovariate(1 / cfg.emergency_interarrival)       # Poisson arrivals
     while t < DAY_END:
         emergencies.append(Surgery(f"E{len(emergencies) + 1}", "emergency", EMERGENCY_MEAN,
                                    lognormal(rng, EMERGENCY_MEAN, EMERGENCY_SD),
-                                   rng.triangular(*TURNOVER), arrival=t))
-        t += rng.exponential(cfg.emergency_interarrival)
+                                   rng.triangular(t_min, t_max, t_mode), arrival=t))
+        t += rng.expovariate(1 / cfg.emergency_interarrival)
     return electives, emergencies
 
 
@@ -350,25 +351,34 @@ def mean(values):
 # ---------- 5. Replications and confidence intervals ----------
 def replicate(cfg, n):
     """n independent days (seeds 1..n) -> one row of results per day."""
-    return pd.DataFrame([ORSuite(cfg, seed).run() for seed in range(1, n + 1)])
+    seeds = [r + 1 for r in range(n)]
+    rows = []
+    for seed in seeds:
+        rows.append(ORSuite(cfg, seed).run())
+    return pd.DataFrame(rows)
 
 
-def confidence_interval(x, conf=0.95):
+def confidence_interval(x, alpha=0.05):
     """Mean and t half-width. Days without a value (NaN) are skipped."""
-    # yarı genişlik h = t(n-1, 0.975) * s / sqrt(n); güven aralığı = ortalama ± h
+    # yarı genişlik h = t(n-1, 1-alpha/2) * s / sqrt(n); güven aralığı = ortalama ± h
+    x = list(pd.Series(x).dropna())
+    n = len(x)
+    t_critical_val = scipy.stats.t.ppf(q=1 - alpha / 2, df=n - 1)
+    h = t_critical_val * np.std(x, ddof=1) / math.sqrt(n)
+    return np.mean(x), h
+
+
+def replications_needed(x, error_beta, alpha=0.05):
+    """n* = min{i >= n0 : t(i-1, 1-alpha/2) * sqrt(S^2(n0) / i) <= beta}, S^2(n0) from the pilot run."""
+    # Pilot çalıştırmanın varyansı sabit tutulur, yarı genişlik beta'nın altına inene kadar i birer artırılır.
     x = pd.Series(x).dropna()
-    h = stats.t.ppf((1 + conf) / 2, len(x) - 1) * x.std() / math.sqrt(len(x))
-    return x.mean(), h
-
-
-def replications_needed(x, beta, conf=0.95):
-    """Smallest n with t(n-1) * s / sqrt(n) <= beta; s comes from the pilot run (Law & Kelton)."""
-    # Pilot çalıştırmanın s değeri sabit tutulur, yarı genişlik beta'nın altına inene kadar n artırılır.
-    s = pd.Series(x).dropna().std()
-    n = 2
-    while stats.t.ppf((1 + conf) / 2, n - 1) * s / math.sqrt(n) > beta:
-        n += 1
-    return n
+    sampl_variance = x.var(ddof=1)
+    i = max(len(x), 2)                              # start from the pilot size n0
+    while True:
+        t_critical_val = scipy.stats.t.ppf(q=1 - alpha / 2, df=i - 1)
+        if t_critical_val * math.sqrt(sampl_variance / i) <= error_beta:
+            return i
+        i += 1
 
 
 if __name__ == "__main__":
